@@ -1,14 +1,27 @@
 # 部署说明
 
-目标：**私有仓库 `NinebotDebug-web` + Netlify 自动构建部署**。
+支持两种 HTTPS 部署方式（Web Bluetooth 强制要求 HTTPS）：
 
-```
-GitHub (private)  ──push──▶  Netlify 自动构建（pnpm build）──▶  https://xxx.netlify.app
-```
+1. **GitHub Pages 免配置部署（推荐）**：不用注册任何第三方平台、不用配任何 Secret，直接依托本仓库自带的 `.github/workflows/pages.yml` 自动构建发布。
+2. **私有仓库 + Netlify 自动构建部署**：见后文。
 
 ---
 
-## 一、创建私有仓库并推送
+## 零、GitHub Pages 免配置部署（推荐）
+
+```
+GitHub (main)  ──push──▶  GitHub Actions (test + build)  ──▶  https://<用户名>.github.io/<仓库名>/
+```
+
+本工程已做子路径适配（`vite.config.ts` 使用 `base: './'`，`manifest.webmanifest`、`sw.js` 与图标全部采用相对路径），可直接跑在 `/NinebotDebug-web/` 子路径下。
+
+1. 首次部署前在 GitHub 仓库进入 **Settings → Pages → Build and deployment**，将 **Source** 选为 **GitHub Actions**（只需选一次，永久生效；无需配置任何第三方账号或 Secret）。
+2. 推送代码到 `main` 分支（或到仓库 **Actions → Deploy to GitHub Pages** 点 **Run workflow**）。
+3. 等待大约 1 分钟构建完成，打开生成的 `https://<用户名>.github.io/<仓库名>/` 即可在手机 Chrome / iOS Bluefy 上直接连接蓝牙使用。
+
+---
+
+## 一、创建私有仓库并推送（Netlify 方案）
 
 ### 方式 A：命令行（推荐）
 

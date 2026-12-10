@@ -93,7 +93,7 @@
     <div id="rows"></div>
 
     <button id="unreg">注销所有 Service Worker 并刷新</button>
-    <a class="btn" href="/?nosw=1">进入主界面（?nosw=1 关闭 SW）</a>
+    <a class="btn" href="./?nosw=1">进入主界面（?nosw=1 关闭 SW）</a>
 
     <pre id="log">检测中…</pre>
 
@@ -161,7 +161,7 @@
         }
 
         // 关键静态资源可达性
-        var files = ['/index.html', '/sw.js', '/manifest.webmanifest', '/icons/icon-192.png']
+        var files = ['./index.html', './sw.js', './manifest.webmanifest', './icons/icon-192.png']
         files.forEach(function (f) {
           var t0 = Date.now()
           fetch(f, { cache: 'no-store' })
@@ -211,7 +211,7 @@
           }).then(function () {
             log('已注销 SW 并清空缓存，2 秒后刷新…')
             setTimeout(function () {
-              location.href = '/?nosw=1'
+              location.href = './?nosw=1'
             }, 1500)
           })
         })

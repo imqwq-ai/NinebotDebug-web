@@ -19,18 +19,30 @@ import {
   formatCapacity,
   nominalVoltage,
 } from '../protocol/bfg'
-import type { BfgState } from '../protocol/types'
+import type { AuthBoardMode, BfgState } from '../protocol/types'
 import { ASSETS, type FirmwareAsset } from '../data/assets'
 import { labelOf } from '../data/firmware-labels'
 import { MODELS, boardOfModel, modelById, modelIdOf } from '../data/models'
-import { detectModel, modelLabel } from '../data/sn-models'
-import { SN_PREFIX_LABEL, looksLikeNinebot, snFilters } from '../data/sn-prefixes'
+import { detectModel, maskSerial, modelLabel } from '../data/sn-models'
+import {
+  A35_PREFIX,
+  SN_PREFIX_LABEL,
+  buildDeviceRequestOptions,
+  matchesScanFilter,
+  type ScanFilterMode,
+} from '../data/sn-prefixes'
 import { loadFirmware } from '../services/firmware'
 import { loadBackups, loadSecrets, saveBackup } from '../services/storage'
 import { runSelfTest, type TestResult } from '../services/selftest'
+import {
+  decodeRegisterPreview,
+  formatDiagReportText,
+  runBatteryDiag,
+  type BatteryDiagReport,
+} from '../services/battery-diag'
 import RiskDialog from '../components/RiskDialog.vue'
 
-const VERSION = '0.9.6'
+const VERSION = '0.9.7'
 const RISK_PHRASE = '我已阅读以上内容并同意继续使用'
 
 const { state, client, pair, disconnect, pushLog, clearLogs } = useClient()
@@ -69,6 +81,16 @@ const scanning = ref(false)
 const busy = ref(false)
 const lastDeviceId = ref(localStorage.getItem('nb.lastDeviceId') ?? '')
 const lastDeviceName = ref(localStorage.getItem('nb.lastDeviceName') ?? '')
+const storedBoardMode = localStorage.getItem('nb.authBoardMode')
+const authBoardMode = ref<AuthBoardMode>(
+  storedBoardMode === '0x04' || storedBoardMode === '0x09' ? storedBoardMode : 'auto',
+)
+client.setAuthBoardMode(authBoardMode.value)
+watch(authBoardMode, (v) => {
+  localStorage.setItem('nb.authBoardMode', v)
+  client.setAuthBoardMode(v)
+  pushLog(`握手目标板号模式：${v}`, 'info')
+})
 let scanStop: (() => void) | null = null
 
 const scanSupported = computed(() => hasBluetooth && 'requestLEScan' in (navigator.bluetooth ?? {}))
@@ -77,6 +99,12 @@ const modelName = computed(() => {
   const serial = state.identity?.serial
   if (!serial) return '未识别'
   return modelLabel(detectModel(serial))
+})
+
+const authBoardLabel = computed(() => {
+  const b = state.identity?.authBoard
+  if (!b) return '—'
+  return b === 0x09 ? '0x09 (VCU/中控)' : `0x${b.toString(16).padStart(2, '0')} (BLE)`
 })
 
 const statusText = computed(() => {
@@ -111,8 +139,8 @@ async function startScan(): Promise<void> {
     scan.addEventListener('advertisementreceived', (event: any) => {
       const device: BluetoothDevice = event.device
       if (deviceMap.has(device.id)) return
-      // 默认只保留像九号序列号的广播名，避免列表里全是无关设备
-      if (!showAllDevices.value && !looksLikeNinebot(device.name)) return
+      // 默认仅保留当前筛选条件匹配的设备（默认仅 A35+ / NADB），避免列表里全是无关蓝牙
+      if (!matchesScanFilter(device.name, scanFilterMode.value, lastDeviceName.value)) return
       deviceMap.set(device.id, device)
       devices.value.push({
         id: device.id,
@@ -147,15 +175,20 @@ function stopScan(): void {
 async function doPicker(): Promise<void> {
   busy.value = true
   try {
-    // 默认按序列号前缀过滤；用户可在「关于」里放开关闭
-    const options = showAllDevices.value
-      ? { acceptAllDevices: true, optionalServices: [UUID_SERVICE_NORDIC, UUID_SERVICE_NINEBOT] }
-      : { filters: snFilters(), optionalServices: [UUID_SERVICE_NORDIC, UUID_SERVICE_NINEBOT] }
-    pushLog(
-      showAllDevices.value
-        ? '打开系统选择器（显示全部设备）…'
-        : `打开系统选择器（只显示前缀 ${SN_PREFIX_LABEL}）…`,
+    const options = buildDeviceRequestOptions(
+      scanFilterMode.value,
+      [UUID_SERVICE_NORDIC, UUID_SERVICE_NINEBOT],
+      lastDeviceName.value,
     )
+    const filterMsg: Record<ScanFilterMode, string> = {
+      a35: `打开系统选择器（仅显示 A35+ 前缀 ${A35_PREFIX}）…`,
+      last: lastDeviceName.value
+        ? `打开系统选择器（仅匹配上次车辆 ${maskSerial(lastDeviceName.value)}）…`
+        : `打开系统选择器（仅显示 A35+ 前缀 ${A35_PREFIX}）…`,
+      ninebot: `打开系统选择器（只显示九号前缀 ${SN_PREFIX_LABEL}）…`,
+      all: '打开系统选择器（显示全部设备）…',
+    }
+    pushLog(filterMsg[scanFilterMode.value])
     await client.pickDevice(options)
     await afterConnect()
   } catch (error) {
@@ -213,11 +246,15 @@ function rememberDevice(device: BluetoothDevice): void {
 async function afterConnect(): Promise<void> {
   const identity = state.identity
   if (!identity) return
+  lastDeviceName.value = identity.serial
+  localStorage.setItem('nb.lastDeviceName', identity.serial)
   const match = detectModel(identity.serial)
-  if (match?.modelId) {
-    modelFilter.value = match.modelId
-    selectedKey.value = firmware.find((f) => f.modelId === match.modelId)?.key ?? selectedKey.value
+  if (match) {
     pushLog(`识别车型：${match.displayName}（SN 前缀 ${match.prefix}）`, 'ok')
+    if (match.modelId) {
+      modelFilter.value = match.modelId
+      selectedKey.value = firmware.find((f) => f.modelId === match.modelId)?.key ?? selectedKey.value
+    }
   }
   const secretHex = loadSecrets()[identity.serial]
   if (identity.savedKey && secretHex) {
@@ -269,7 +306,7 @@ async function doLogin(): Promise<void> {
 /** 连接卡里的动态提示：按当前所处阶段告诉用户下一步做什么 */
 const connectHint = computed(() => {
   if (!state.connected) {
-    return '仪表通电后点「连接车辆」，在系统选择器里选广播名为车辆 SN 的设备（14 位，如 2PDE********）。'
+    return '仪表通电后点「连接车辆」，默认仅筛选 A35+（前缀 NADB）；找不到时可在上方切换「扫描筛选」。'
   }
   if (state.authenticated) {
     return '已认证：可以刷写固件、调容量档、改灯条颜色。'
@@ -398,11 +435,25 @@ const bfgBusy = ref(false)
 const bfgConfirmOpen = ref(false)
 const flashConfirmOpen = ref(false)
 const pairGuideOpen = ref(false)
-/** 是否显示全部 BLE 设备（默认按序列号前缀过滤） */
-const showAllDevices = ref(localStorage.getItem('nb.showAllDevices') === '1')
-watch(showAllDevices, (v) => {
-  localStorage.setItem('nb.showAllDevices', v ? '1' : '0')
-  pushLog(v ? '蓝牙过滤已关闭：将显示全部设备' : '蓝牙过滤已开启：只显示九号序列号前缀设备', 'warn')
+/** BLE 扫描筛选模式（默认仅 A35+ / NADB，避免周围无关蓝牙干扰选择） */
+const storedScanFilter = localStorage.getItem('nb.scanFilterMode')
+const scanFilterMode = ref<ScanFilterMode>(
+  storedScanFilter === 'a35' ||
+    storedScanFilter === 'last' ||
+    storedScanFilter === 'ninebot' ||
+    storedScanFilter === 'all'
+    ? storedScanFilter
+    : 'a35',
+)
+watch(scanFilterMode, (v) => {
+  localStorage.setItem('nb.scanFilterMode', v)
+  const desc: Record<ScanFilterMode, string> = {
+    a35: `仅筛选 A35+（前缀 ${A35_PREFIX}）`,
+    last: `仅匹配上次车辆（${maskSerial(lastDeviceName.value)}）`,
+    ninebot: '显示全部已收录九号前缀设备',
+    all: '已关闭过滤，将显示附近全部蓝牙设备',
+  }
+  pushLog(`扫描筛选：${desc[v]}`, v === 'all' ? 'warn' : 'info')
 })
 const captureBle = ref(false)
 watch(captureBle, (v) => {
@@ -461,21 +512,112 @@ function restoreBfg(): void {
   pushToast('已填回备份值', 'info', 3000)
 }
 
+/* ------------------------------------------------------------ 全景电池诊断（只读） */
+const diagBusy = ref(false)
+const diagDone = ref(0)
+const diagTotal = ref(0)
+const diagCurrent = ref('')
+const diagReport = ref<BatteryDiagReport | null>(null)
+
+const diagPercent = computed(() =>
+  diagTotal.value > 0 ? Math.min(100, Math.round((diagDone.value * 100) / diagTotal.value)) : 0,
+)
+const diagSummary = computed(() => diagReport.value?.summary ?? null)
+const diagOkCount = computed(() => diagReport.value?.entries.filter((e) => e.ok).length ?? 0)
+
+const fmtV = (v: number | null): string => (v !== null ? `${v.toFixed(2)}V` : '—')
+const fmtAh = (mah: number | null): string => (mah !== null ? `${(mah / 1000).toFixed(1)} Ah` : '—')
+const fmtPct = (p: number | null): string => (p !== null ? `${p}%` : '—')
+
+async function startBatteryDiag(): Promise<void> {
+  if (!state.authenticated) return pushToast('请先连接并完成认证', 'warn')
+  diagBusy.value = true
+  diagDone.value = 0
+  diagTotal.value = 30
+  diagCurrent.value = '准备只读扫描…'
+  try {
+    const report = await runBatteryDiag(
+      (mod, idx, len, timeoutMs) => client.probeRegister(mod, idx, len, timeoutMs),
+      {
+        serial: state.identity?.serial ?? null,
+        modelName: modelName.value,
+        authBoard: state.identity?.authBoard ?? null,
+        appVersion: VERSION,
+        gatt: client.getGattSummary(),
+      },
+      {
+        onProgress: (done, total, label) => {
+          diagDone.value = done
+          diagTotal.value = total
+          diagCurrent.value = label
+        },
+        onLog: (msg, level = 'info') => pushLog(msg, level),
+      },
+    )
+    diagReport.value = report
+    pushToast(
+      report.abortedDisconnected ? '扫描因断连中断（已保留已读结果）' : '全景诊断完成',
+      report.abortedDisconnected ? 'warn' : 'ok',
+      4000,
+    )
+  } catch (error) {
+    pushToast(`诊断异常：${(error as Error).message}`, 'error', 5000)
+  } finally {
+    diagBusy.value = false
+  }
+}
+
+async function copyDiagReport(): Promise<void> {
+  if (!diagReport.value) return
+  const text = formatDiagReportText(diagReport.value)
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      throw new Error('clipboard api unavailable')
+    }
+    pushToast('已复制脱敏诊断报告', 'ok')
+  } catch {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.top = '-9999px'
+    document.body.appendChild(ta)
+    ta.focus()
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    pushToast(ok ? '已复制脱敏诊断报告' : '复制失败，请从日志查看', ok ? 'ok' : 'warn', 4000)
+  }
+}
+
 /* ------------------------------------------------------------ 调试台 */
 const probeModule = ref(0x01)
 const probeIndex = ref('0x3d')
+const probeLength = ref(2)
 const probeResult = ref('')
 const rawHex = ref('')
 
 async function readProbe(): Promise<void> {
   const idx = Number(probeIndex.value.startsWith('0x') ? probeIndex.value : `0x${probeIndex.value}`)
   if (!Number.isFinite(idx)) return pushToast('索引不是合法 hex', 'warn')
-  try {
-    const bytes = await client.readRegister(probeModule.value, idx, 2)
-    probeResult.value = toHex(bytes)
-    pushLog(`读 reg[0x${idx.toString(16)}] = ${toHex(bytes)}`)
-  } catch (error) {
-    pushToast(`读取失败：${(error as Error).message}`, 'error', 5000)
+  const res = await client.probeRegister(probeModule.value, idx, probeLength.value, 2500)
+  if (res.ok && res.data) {
+    const preview = decodeRegisterPreview(res.data)
+    probeResult.value = preview
+    pushLog(
+      `读 [0x${probeModule.value.toString(16).padStart(2, '0')}:0x${idx.toString(16).padStart(2, '0')}] (${res.elapsedMs}ms) ${preview}`,
+      'ok',
+    )
+  } else {
+    const msg = res.reason === 'timeout' ? '无应答 (超时，未断连)' : `失败 (${res.error ?? res.reason})`
+    probeResult.value = msg
+    pushLog(
+      `读 [0x${probeModule.value.toString(16).padStart(2, '0')}:0x${idx.toString(16).padStart(2, '0')}] ${msg}`,
+      'warn',
+    )
+    pushToast(msg, 'warn', 3500)
   }
 }
 
@@ -689,6 +831,20 @@ onBeforeUnmount(() => stopScan())
         <span class="k">SN</span>
         <span class="v mono">{{ state.identity?.serial || '------' }}</span>
       </div>
+      <div v-if="state.identity" class="stat">
+        <span class="k">握手板</span>
+        <span class="v mono">{{ authBoardLabel }}</span>
+      </div>
+
+      <label class="field" style="margin-top: 10px">
+        <span>扫描筛选</span>
+        <select v-model="scanFilterMode" class="input" :disabled="scanning || busy">
+          <option value="a35">仅 A35+（前缀 NADB，推荐）</option>
+          <option v-if="lastDeviceName" value="last">仅上次车辆（{{ maskSerial(lastDeviceName) }}）</option>
+          <option value="ninebot">全部已收录九号车型</option>
+          <option value="all">附近全部蓝牙设备（不过滤）</option>
+        </select>
+      </label>
 
       <!-- 与参考实现一致的四步操作 -->
       <div class="row two" style="margin-top: 12px">
@@ -714,6 +870,20 @@ onBeforeUnmount(() => stopScan())
         <button class="link-btn" @click="pairGuideOpen = true">配对步骤说明</button>
         <button class="link-btn" @click="reconnectLast">直连上次设备</button>
       </div>
+
+      <details class="subfold">
+        <summary>连接兼容设置（A35+ / 未收录车型）</summary>
+        <div class="subfold-body">
+          <label class="field">
+            <span>握手目标板号</span>
+            <select v-model="authBoardMode" class="input">
+              <option value="auto">自动 0x04 → 0x09（推荐）</option>
+              <option value="0x04">仅 0x04（新款 DIS/BLE）</option>
+              <option value="0x09">仅 0x09（老款 VCU/中控）</option>
+            </select>
+          </label>
+        </div>
+      </details>
 
       <div v-if="devices.length" class="list" style="margin-top: 4px">
         <div v-for="d in devices" :key="d.id" class="item" @click="connectTo(d)">
@@ -844,6 +1014,96 @@ onBeforeUnmount(() => stopScan())
       </p>
     </section>
 
+    <!-- 电池 / 锂电全景诊断（只读） -->
+    <section class="card">
+      <div class="sec-hd">
+        <h2>电池 / 锂电全景诊断</h2>
+        <span class="right"><span class="chip ok">只读 · 零写入</span></span>
+      </div>
+      <p class="muted" style="margin: 0">
+        针对 A35+ / 4813 换 4825 锂电容量打架排查：安全只读仪表 (0x01)、原厂锂电 BMS (0x22/0x07)、BFG (0x10) 与中控 (0x09)，单个寄存器超时不会断开连接。
+      </p>
+
+      <div v-if="diagBusy || diagCurrent" class="progress">
+        <div class="bar" :style="{ width: diagPercent + '%' }" />
+      </div>
+      <p v-if="diagBusy" class="muted" style="margin: 0 0 6px">
+        正在扫描 ({{ diagDone }}/{{ diagTotal }})：{{ diagCurrent }}
+      </p>
+
+      <div class="row btns" style="margin-top: 10px">
+        <button
+          class="btn primary"
+          :disabled="!state.authenticated || diagBusy || busy || bfgBusy || flashBusy"
+          @click="startBatteryDiag"
+        >
+          {{ diagBusy ? '诊断中…' : diagReport ? '重新全景诊断' : '开始全景诊断' }}
+        </button>
+        <button class="btn" :disabled="!diagReport" @click="copyDiagReport">复制诊断报告</button>
+      </div>
+
+      <template v-if="diagReport && diagSummary">
+        <div class="diag-findings">
+          <div
+            v-for="(f, idx) in diagReport.findings"
+            :key="idx"
+            class="diag-finding"
+            :class="f.level"
+          >
+            <div class="diag-finding-title">{{ f.title }}</div>
+            <div class="diag-finding-detail">{{ f.detail }}</div>
+          </div>
+        </div>
+
+        <div class="kv" style="margin-top: 12px">
+          <div class="k">BMS 模块</div>
+          <div class="v mono">
+            {{ diagSummary.bmsModule ? `0x${diagSummary.bmsModule.toString(16).padStart(2, '0')}` : '无应答' }}
+          </div>
+          <div class="k">BMS / 仪表电量</div>
+          <div class="v">{{ fmtPct(diagSummary.bmsSoc) }} / {{ fmtPct(diagSummary.disSoc) }}</div>
+          <div class="k">BMS / 仪表电压</div>
+          <div class="v">
+            {{ fmtV(diagSummary.bmsVoltageV) }} / {{ fmtV(diagSummary.disVoltageV ?? diagSummary.disBusVoltageV) }}
+          </div>
+          <div class="k">BMS 设计 / 满充</div>
+          <div class="v">{{ fmtAh(diagSummary.bmsDesignMah) }} / {{ fmtAh(diagSummary.bmsFullMah) }}</div>
+          <div class="k">仪表剩余 / 反推</div>
+          <div class="v">
+            {{ diagSummary.disRemMah !== null ? `${diagSummary.disRemMah} mAh` : '—' }} / {{ fmtAh(diagSummary.disInferredFullMah) }}
+          </div>
+          <div class="k">剩余续航 / BFG</div>
+          <div class="v">
+            {{ diagSummary.disLeftKm !== null ? `${diagSummary.disLeftKm.toFixed(1)} km` : '—' }} /
+            {{ diagSummary.bfgPresent ? '存在 (0x10)' : '未检测到' }}
+          </div>
+        </div>
+
+        <details class="subfold">
+          <summary>查看全部寄存器明细（{{ diagOkCount }}/{{ diagReport.entries.length }} 应答）</summary>
+          <div class="subfold-body diag-table">
+            <div
+              v-for="e in diagReport.entries"
+              :key="e.id"
+              class="diag-row"
+              :class="{ miss: !e.ok }"
+            >
+              <div class="diag-k">
+                <div class="diag-addr mono">
+                  0x{{ e.module.toString(16).padStart(2, '0') }}:0x{{ e.index.toString(16).padStart(2, '0') }} ({{ e.length }}B)
+                </div>
+                <div class="diag-lbl">{{ e.label }}</div>
+              </div>
+              <div class="diag-v">
+                <div class="diag-val">{{ e.decoded }}</div>
+                <div v-if="e.rawHex" class="diag-hex mono">{{ e.rawHex }} · {{ e.elapsedMs }}ms</div>
+              </div>
+            </div>
+          </div>
+        </details>
+      </template>
+    </section>
+
     <!-- 电池 -->
     <section class="card">
       <div class="sec-hd">
@@ -883,9 +1143,9 @@ onBeforeUnmount(() => stopScan())
       </div>
 
       <div class="row btns" style="margin-top: 10px">
-        <button class="btn" :disabled="!state.authenticated || bfgBusy" @click="readBfg">读取</button>
+        <button class="btn" :disabled="!state.authenticated || bfgBusy || diagBusy" @click="readBfg">读取</button>
         <button class="btn" :disabled="!bfg" @click="restoreBfg">恢复</button>
-        <button class="btn primary" :disabled="!state.authenticated || bfgBusy || !bfgDirty" @click="openWriteConfirm">
+        <button class="btn primary" :disabled="!state.authenticated || bfgBusy || diagBusy || !bfgDirty" @click="openWriteConfirm">
           写入 0x{{ targetProfile.toString(16).toUpperCase() }}
         </button>
       </div>
@@ -899,20 +1159,35 @@ onBeforeUnmount(() => stopScan())
           <span class="right muted">展开</span>
         </div>
       </summary>
-      <div class="row two">
-        <label class="field">
-          <span>模块</span>
-          <select v-model.number="probeModule" class="input">
-            <option :value="1">0x01 仪表</option>
-            <option :value="16">0x10 电池计量</option>
-          </select>
-        </label>
+      <label class="field">
+        <span>模块</span>
+        <select v-model.number="probeModule" class="input">
+          <option :value="1">0x01 仪表 (DIS)</option>
+          <option :value="4">0x04 蓝牙 (BLE)</option>
+          <option :value="9">0x09 中控 (VCU)</option>
+          <option :value="16">0x10 计量板 (BFG)</option>
+          <option :value="32">0x20 控制器 (MCU)</option>
+          <option :value="34">0x22 锂电 (BMS1)</option>
+          <option :value="35">0x23 彩屏/BMS2</option>
+          <option :value="7">0x07 旧版 BMS1</option>
+        </select>
+      </label>
+      <div class="row two" style="margin-top: 8px">
         <label class="field">
           <span>寄存器</span>
           <input v-model="probeIndex" class="input mono" />
         </label>
+        <label class="field">
+          <span>长度 (字节)</span>
+          <select v-model.number="probeLength" class="input">
+            <option :value="1">1 字节</option>
+            <option :value="2">2 字节</option>
+            <option :value="4">4 字节</option>
+            <option :value="14">14 字节 (SN)</option>
+          </select>
+        </label>
       </div>
-      <button class="btn block" style="margin-top: 10px" :disabled="!state.authenticated" @click="readProbe">读取寄存器</button>
+      <button class="btn block" style="margin-top: 10px" :disabled="!state.authenticated || diagBusy" @click="readProbe">读取寄存器（超时不断连）</button>
       <p v-if="probeResult" class="mono" style="margin: 8px 0 0">返回 {{ probeResult }}</p>
 
       <div class="sep"></div>
@@ -974,12 +1249,16 @@ onBeforeUnmount(() => stopScan())
         </div>
       </div>
       <div class="opt-row">
-        <span class="opt-k">显示全部蓝牙设备</span>
-        <input v-model="showAllDevices" type="checkbox" />
+        <span class="opt-k">蓝牙扫描筛选</span>
+        <div class="seg">
+          <button :class="{ on: scanFilterMode === 'a35' }" @click="scanFilterMode = 'a35'">仅 A35+</button>
+          <button :class="{ on: scanFilterMode === 'ninebot' }" @click="scanFilterMode = 'ninebot'">全九号</button>
+          <button :class="{ on: scanFilterMode === 'all' }" @click="scanFilterMode = 'all'">全部</button>
+        </div>
       </div>
       <p class="muted" style="margin: 0 0 8px">
-        默认只显示九号车型序列号前缀的设备（{{ SN_PREFIX_LABEL }}）。找不到你的车、
-        或车名被改过时，再打开这个开关，系统选择器就会列出附近全部 BLE 设备。
+        默认仅筛选 A35+ 实机前缀（{{ A35_PREFIX }}），避免周围其它蓝牙干扰；如需连接其他九号车型（{{ SN_PREFIX_LABEL }}）
+        或查看附近全部 BLE 设备，可在此或连接卡片切换。
       </p>
 
       <div class="opt-row">
@@ -1026,7 +1305,7 @@ onBeforeUnmount(() => stopScan())
         <li><b>扫描</b>点「扫描」，在系统选择器里选广播名为 <b>车辆 SN</b> 的设备（14 位，如 2PDE********）。</li>
         <li><b>读身份</b>连接后自动读 0x5B，卡片里显示 SN 与车型；读不到说明选错设备或仪表没通电。</li>
         <li><b>配对</b>点「配对」，应用会连发 3 次 0x5D 再发 0x5C，此时仪表闪灯或响提示音。</li>
-        <li><b>按键</b><b>60 秒内</b>按车上确认键（多为右把手功能键<b>长按 1–2 秒</b>，或仪表按键）。</li>
+        <li><b>按键</b><b>60 秒内</b>按车上确认键（多为右把手功能键/自定义键，部分车型短按 1 下，部分车型需长按 1–2 秒，或仪表按键；A35+ 等 A+ 系列建议先尝试<b>短按右把手自定义键</b>，避免长按误关机）。</li>
         <li><b>认证</b>成功后自动完成 Encryption2 认证，日志出现「认证通过」，密钥存进本机。</li>
         <li><b>以后</b>同一台车再连，直接点「认证」即可免按键，不必重复配对。</li>
       </ol>

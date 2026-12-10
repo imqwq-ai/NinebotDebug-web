@@ -41,6 +41,7 @@ const PREFIX_TABLE: SnMatch[] = [
   { prefix: '4LDA', modelId: 'mz3', displayName: 'Mz3 30' },
   { prefix: '4LDB', modelId: 'mz3', displayName: 'Mz3 30 闪骑' },
   { prefix: '2HDC', modelId: null, displayName: 'N3 70c' },
+  { prefix: 'NADB', modelId: null, displayName: 'A35+' },
 ]
 
 /** SN → 车型 */

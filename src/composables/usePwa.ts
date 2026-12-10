@@ -44,7 +44,7 @@ function bind(): void {
   if (canUseSw) {
     // 3 秒内没注册成功就不再等，避免个别 WebView 卡住
     Promise.race([
-      navigator.serviceWorker.register('/sw.js').then(() => {
+      navigator.serviceWorker.register('./sw.js').then(() => {
         offlineReady.value = true
       }),
       new Promise((resolve) => setTimeout(resolve, 3000)),

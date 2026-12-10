@@ -871,3 +871,127 @@
   font-weight: 650;
   border-radius: 14px;
 }
+
+/* ---------------- 兼容折叠块 & 全景电池诊断 ---------------- */
+.subfold {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.subfold > summary {
+  list-style: none;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.subfold > summary::-webkit-details-marker {
+  display: none;
+}
+.subfold > summary::after {
+  content: '展开';
+  font-size: 11px;
+  color: var(--dim);
+}
+.subfold[open] > summary::after {
+  content: '收起';
+}
+.subfold-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.diag-findings {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.diag-finding {
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.diag-finding.ok {
+  background: var(--ok-soft);
+  border-color: color-mix(in srgb, var(--ok) 28%, transparent);
+}
+.diag-finding.warn {
+  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+}
+.diag-finding.info {
+  background: var(--surface-2);
+}
+.diag-finding-title {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--text);
+}
+.diag-finding.ok .diag-finding-title {
+  color: var(--ok);
+}
+.diag-finding.warn .diag-finding-title {
+  color: var(--warn);
+}
+.diag-finding-detail {
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-2);
+}
+
+.diag-table {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.diag-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 0;
+  border-bottom: 1px dashed var(--line);
+  font-size: 11.5px;
+}
+.diag-row:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.diag-row .diag-k {
+  min-width: 0;
+  flex: 1;
+}
+.diag-row .diag-addr {
+  color: var(--dim);
+  font-size: 10.5px;
+}
+.diag-row .diag-lbl {
+  color: var(--text-2);
+  margin-top: 1px;
+}
+.diag-row .diag-v {
+  text-align: right;
+  max-width: 55%;
+  word-break: break-all;
+}
+.diag-row .diag-val {
+  color: var(--text);
+}
+.diag-row.miss .diag-val {
+  color: var(--dim);
+}
+.diag-row .diag-hex {
+  color: var(--dim);
+  font-size: 10.5px;
+  margin-top: 1px;
+}
+

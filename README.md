@@ -67,6 +67,7 @@
 | `3QDB` | Fz5 110 | — |
 | `4LDA` / `4LDB` | Mz3 30 / Mz3 30 闪骑 | ✅ MZ3 30 |
 | `2HDC` | N3 70c | — |
+| `NADB` | A35+ | — |
 
 > 前缀表取自上游 NinebotDebug 的 `MODEL_ENTRIES`。没有内置固件的车型仍可连接、读寄存器、调灯条与容量档。
 

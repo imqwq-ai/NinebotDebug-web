@@ -36,6 +36,25 @@ class NinebotBleClient {
     this.disconnecting = false;
     this.gattListenersAttached = false;
     this.debugCaptureBle = false;
+    this.authBoard = 0x04;
+    this.authBoardMode = "auto";
+    this.gattSummary = null;
+  }
+
+  setAuthBoardMode(mode) {
+    if (mode === "0x04" || mode === "0x09" || mode === "auto") {
+      this.authBoardMode = mode;
+    } else {
+      this.authBoardMode = "auto";
+    }
+  }
+
+  getAuthBoardMode() {
+    return this.authBoardMode;
+  }
+
+  getGattSummary() {
+    return this.gattSummary;
   }
 
   log(message) {
@@ -51,6 +70,8 @@ class NinebotBleClient {
   /* ---------------------------------------------------------------- */
 
   async connect(nameOverride = "", deviceOverride = null, requestOptions = null) {
+    this.disconnecting = false;
+    this.gattSummary = null;
     if (!deviceOverride && !navigator.bluetooth) {
       throw new Error(
         "此浏览器不支持 Web Bluetooth。请使用 Bluefy（iOS）或 Chrome/Edge（桌面/Android）。"
@@ -115,6 +136,14 @@ class NinebotBleClient {
 
     this.tx = await service.getCharacteristic(txUuid);
     this.rx = await service.getCharacteristic(rxUuid);
+    this.gattSummary = {
+      deviceName: this.deviceName,
+      serviceUuid: service.uuid,
+      txUuid,
+      rxUuid,
+      writeWithResponse: !!this.tx.properties.write,
+      writeWithoutResponse: !!this.tx.properties.writeWithoutResponse,
+    };
     this.log(
       `tx_properties=0x${(this.tx.properties.write ? 0x04 : 0) |
       (this.tx.properties.writeWithoutResponse ? 0x08 : 0)} write_type=${
@@ -341,7 +370,7 @@ class NinebotBleClient {
     request.reject(error);
   }
 
-  newPending(predicate, timeoutMs, initial, interim) {
+  newPending(predicate, timeoutMs, initial, interim, failOnTimeout = true) {
     if (this.pending) throw new Error("上一条 BLE 请求尚未完成");
     return new Promise((resolve, reject) => {
       const request = {
@@ -356,14 +385,18 @@ class NinebotBleClient {
       request.timer = setTimeout(() => {
         if (this.pending !== request) return;
         this.pending = null;
-        reject(new Error("车辆响应超时；连接已停止以确保状态确定"));
-        this.fail("车辆响应超时，已断开连接");
+        if (failOnTimeout) {
+          reject(new Error("车辆响应超时；连接已停止以确保状态确定"));
+          this.fail("车辆响应超时，已断开连接");
+        } else {
+          reject(new Error("TIMEOUT"));
+        }
       }, timeoutMs);
     });
   }
 
-  async requestInitial(plain, predicate, timeoutMs, interim) {
-    const promise = this.newPending(predicate, timeoutMs, true, interim);
+  async requestInitial(plain, predicate, timeoutMs, interim, failOnTimeout = true) {
+    const promise = this.newPending(predicate, timeoutMs, true, interim, failOnTimeout);
     try {
       await this.writeWire(this.encryption.encryptInitial(plain));
     } catch (error) {
@@ -374,8 +407,8 @@ class NinebotBleClient {
     return promise;
   }
 
-  async requestSession(plain, predicate, timeoutMs, interim, preferNoResponse = false) {
-    const promise = this.newPending(predicate, timeoutMs, false, interim);
+  async requestSession(plain, predicate, timeoutMs, interim, preferNoResponse = false, failOnTimeout = true) {
+    const promise = this.newPending(predicate, timeoutMs, false, interim, failOnTimeout);
     try {
       const counter = this.nextCounter();
       const wire = await this.encryption.encryptFrame(counter, plain);
@@ -398,13 +431,42 @@ class NinebotBleClient {
   /* authentication                                                   */
   /* ---------------------------------------------------------------- */
 
-  async precomm() {
-    const plain = hex("5AA5003E045B00");
-    const frame = await this.requestInitial(
+  async precommWithBoard(board, timeoutMs = 6000, failOnTimeout = true) {
+    const plain = new Uint8Array([0x5a, 0xa5, 0x00, PROTOCOL2_BT_ID, board & 0xff, 0x5b, 0x00]);
+    return await this.requestInitial(
       plain,
-      (f) => f.length >= 37 && f[3] === 0x04 && f[5] === 0x5b,
-      6000
+      (f) => f.length >= 37 && f[3] === (board & 0xff) && f[5] === 0x5b,
+      timeoutMs,
+      null,
+      failOnTimeout
     );
+  }
+
+  async precomm() {
+    let frame;
+    let board = 0x04;
+    if (this.authBoardMode === "0x09") {
+      board = 0x09;
+      frame = await this.precommWithBoard(0x09, 6000, true);
+    } else if (this.authBoardMode === "0x04") {
+      board = 0x04;
+      frame = await this.precommWithBoard(0x04, 6000, true);
+    } else {
+      try {
+        board = 0x04;
+        frame = await this.precommWithBoard(0x04, 3500, false);
+      } catch (error) {
+        if (error?.message === "TIMEOUT" && this.server && this.server.connected) {
+          this.log("0x04 握手无应答，自动尝试 0x09 (VCU/中控)…");
+          this.receiveBuffer = new Uint8Array(0);
+          board = 0x09;
+          frame = await this.precommWithBoard(0x09, 4500, true);
+        } else {
+          throw error;
+        }
+      }
+    }
+    this.authBoard = board;
     const savedKey = frame[6] !== 0;
     const authParameter = frame.slice(7, 23);
     const serialBytes = frame.slice(23, 37);
@@ -413,17 +475,19 @@ class NinebotBleClient {
       .replace(/\0/g, "")
       .trim()
       .toUpperCase();
-    if (!/^[A-Z0-9]{14}$/.test(serial)) {
-      throw new Error("车辆未返回有效的 14 字节序列号");
+    if (!/^[A-Z0-9_-]{8,14}$/.test(serial)) {
+      this.log(`无效序列号原始字节: ${bytesToHex(serialBytes)}`);
+      throw new Error("车辆未返回有效的序列号");
     }
     this.identity = {
       savedKey,
       authParameter,
       serialBytes,
-      serial
+      serial,
+      authBoard: this.authBoard
     };
     this.log(
-      `Vehicle identity serial=${serial.slice(0, 2)}****${serial.slice(-4)} saved_key=${savedKey}`
+      `Vehicle identity serial=${serial.slice(0, 2)}****${serial.slice(-4)} saved_key=${savedKey} auth_board=0x${this.authBoard.toString(16).padStart(2, "0")}`
     );
     this.listener.onIdentity?.(this.identity);
     return this.identity;
@@ -440,6 +504,7 @@ class NinebotBleClient {
 
   async pair() {
     const identity = this.identity || (await this.precomm());
+    const board = identity.authBoard || this.authBoard || 0x04;
     const secret = randomBytes(32);
     await this.encryption.establish(secret.slice(0, 16), identity.authParameter);
     this.counter = 2;
@@ -448,7 +513,7 @@ class NinebotBleClient {
     this.status("正在准备临时配对…");
     for (let index = 0; index < 3; index++) {
       await this.sendEncryptedNoWait(
-        concat(hex("5AA50E3E045D00"), identity.serialBytes)
+        concat(new Uint8Array([0x5a, 0xa5, 0x0e, PROTOCOL2_BT_ID, board, 0x5d, 0x00]), identity.serialBytes)
       );
       if (index < 2) await sleep(510);
     }
@@ -458,8 +523,8 @@ class NinebotBleClient {
 
     this.status("配对请求已发送，请在车辆按键上确认…");
     const reply = await this.requestSession(
-      concat(hex("5AA5203E045C00"), secret),
-      (f) => f.length >= 7 && f[3] === 0x04 && f[5] === 0x5c && f[6] !== 0,
+      concat(new Uint8Array([0x5a, 0xa5, 0x20, PROTOCOL2_BT_ID, board, 0x5c, 0x00]), secret),
+      (f) => f.length >= 7 && f[3] === board && f[5] === 0x5c && f[6] !== 0,
       60000,
       (f) => {
         if (f[6] === 0) {
@@ -475,9 +540,10 @@ class NinebotBleClient {
   }
 
   async authenticate(serialBytes) {
+    const board = this.authBoard || 0x04;
     const reply = await this.requestSession(
-      concat(hex("5AA50E3E045D00"), serialBytes),
-      (f) => f.length >= 7 && f[3] === 0x04 && f[5] === 0x5d,
+      concat(new Uint8Array([0x5a, 0xa5, 0x0e, PROTOCOL2_BT_ID, board, 0x5d, 0x00]), serialBytes),
+      (f) => f.length >= 7 && f[3] === board && f[5] === 0x5d,
       6000
     );
     if (reply[6] !== 1) throw new Error("车辆拒绝认证");
@@ -594,6 +660,56 @@ class NinebotBleClient {
 
   readDisRegister(index, length = 2) {
     return this.readRegister(0x01, index, length);
+  }
+
+  /** 只读探测寄存器：超时不断开连接，供全模块诊断与调试台使用 */
+  async probeRegister(module, index, length = 2, timeoutMs = 1500) {
+    const t0 = Date.now();
+    if (!this.authenticated || !this.server || !this.server.connected) {
+      return {
+        ok: false,
+        data: null,
+        reason: "disconnected",
+        error: "未认证或已断开",
+        elapsedMs: 0
+      };
+    }
+    const plain = NinebotBleClient.buildRegisterReadFrame(module, index, length);
+    try {
+      const response = await this.requestSession(
+        plain,
+        (f) =>
+          f.length >= 7 &&
+          f[3] === (module & 0xff) &&
+          f[4] === 0x3e &&
+          f[5] === 0x04 &&
+          f[6] === (index & 0xff),
+        timeoutMs,
+        null,
+        true,
+        false
+      );
+      return {
+        ok: true,
+        data: response.slice(7),
+        elapsedMs: Date.now() - t0
+      };
+    } catch (error) {
+      const msg = error?.message || String(error);
+      const reason =
+        msg === "TIMEOUT"
+          ? "timeout"
+          : !this.server || !this.server.connected
+            ? "disconnected"
+            : "error";
+      return {
+        ok: false,
+        data: null,
+        reason,
+        error: msg,
+        elapsedMs: Date.now() - t0
+      };
+    }
   }
 
   async writeBfgProfile(profile) {

@@ -8,6 +8,7 @@ import basicSsl from '@vitejs/plugin-basic-ssl'
  * 首次打开会提示证书不受信任 —— 点「高级 → 继续前往」即可。
  */
 export default defineConfig({
+  base: './',
   plugins: [vue(), basicSsl()],
   server: {
     host: true,

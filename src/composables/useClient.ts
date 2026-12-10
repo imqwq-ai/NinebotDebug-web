@@ -8,20 +8,16 @@
 import { computed, reactive, readonly } from 'vue'
 import { NinebotBleClient } from '../protocol/vendor/client'
 import { fromHex } from '../core/bytes'
+import type { AuthBoardMode, GattSummary, ProbeReadResult, VehicleIdentity } from '../protocol/types'
 import { loadSecrets, saveSecret } from '../services/storage'
+
+export type { VehicleIdentity }
 
 export interface LogItem {
   id: number
   time: string
   text: string
   level: 'info' | 'ok' | 'warn' | 'error'
-}
-
-export interface VehicleIdentity {
-  savedKey: boolean
-  authParam: Uint8Array
-  serialBytes: Uint8Array
-  serial: string
 }
 
 interface ClientState {
@@ -55,7 +51,10 @@ const raw = new NinebotBleClient({
   onStatus: (m: string) => pushLog(`[status] ${m}`, 'info'),
   onIdentity: (identity: VehicleIdentity) => {
     state.identity = identity
-    pushLog(`身份: SN=${identity.serial} savedKey=${identity.savedKey}`, 'ok')
+    const boardTag = identity.authBoard
+      ? ` authBoard=0x${identity.authBoard.toString(16).padStart(2, '0')}`
+      : ''
+    pushLog(`身份: SN=${identity.serial}${boardTag} savedKey=${identity.savedKey}`, 'ok')
   },
   onAuthenticated: () => {
     state.authenticated = true
@@ -86,6 +85,25 @@ export const client = Object.assign(raw as unknown as Record<string, unknown>, {
   setCapture(value: boolean): void {
     ;(raw as unknown as { debugCaptureBle: boolean }).debugCaptureBle = value
   },
+  /** 握手目标板模式（auto / 0x04 / 0x09） */
+  setAuthBoardMode(mode: AuthBoardMode): void {
+    raw.setAuthBoardMode(mode)
+  },
+  getAuthBoardMode(): AuthBoardMode {
+    return raw.getAuthBoardMode() as AuthBoardMode
+  },
+  getGattSummary(): GattSummary | null {
+    return raw.getGattSummary() as GattSummary | null
+  },
+  /** 只读探测寄存器：超时不断开连接 */
+  async probeRegister(
+    module: number,
+    index: number,
+    length = 2,
+    timeoutMs = 1500,
+  ): Promise<ProbeReadResult> {
+    return (await raw.probeRegister(module, index, length, timeoutMs)) as ProbeReadResult
+  },
   /** 手动填入 secret（16/32 字节 hex）直接认证 */
   async loginWithSecretHex(hexText: string): Promise<void> {
     const clean = String(hexText).replace(/[^0-9a-fA-F]/g, '')
@@ -94,11 +112,18 @@ export const client = Object.assign(raw as unknown as Record<string, unknown>, {
     }
     await raw.login(fromHex(clean))
   },
-}) as unknown as NinebotBleClient & {
+}) as unknown as Omit<
+  NinebotBleClient,
+  'probeRegister' | 'setAuthBoardMode' | 'getAuthBoardMode' | 'getGattSummary'
+> & {
   connectDevice(device: BluetoothDevice, nameOverride?: string): Promise<VehicleIdentity>
   pickDevice(requestOptions?: unknown): Promise<VehicleIdentity>
   loginWithSecretHex(hexText: string): Promise<void>
   setCapture(value: boolean): void
+  setAuthBoardMode(mode: AuthBoardMode): void
+  getAuthBoardMode(): AuthBoardMode
+  getGattSummary(): GattSummary | null
+  probeRegister(module: number, index: number, length?: number, timeoutMs?: number): Promise<ProbeReadResult>
 }
 
 /** 用系统选择器连接（参考实现原生路径） */

@@ -2,6 +2,25 @@
 
 import type { Bytes } from '../core/bytes'
 
+export type AuthBoardMode = 'auto' | '0x04' | '0x09'
+
+export interface GattSummary {
+  deviceName: string
+  serviceUuid: string
+  txUuid: string
+  rxUuid: string
+  writeWithResponse: boolean
+  writeWithoutResponse: boolean
+}
+
+export interface ProbeReadResult {
+  ok: boolean
+  data: Uint8Array | null
+  reason?: 'timeout' | 'disconnected' | 'error'
+  error?: string
+  elapsedMs: number
+}
+
 export interface VehicleIdentity {
   /** 车辆是否已保存过 BLE 密码（true 表示可直接 login） */
   savedKey: boolean
@@ -11,6 +30,8 @@ export interface VehicleIdentity {
   serialBytes: Bytes
   /** SN 字符串（大写） */
   serial: string
+  /** 握手/认证使用的目标板号（0x04=BLE, 0x09=VCU） */
+  authBoard?: number
 }
 
 export interface ClientEvents {
