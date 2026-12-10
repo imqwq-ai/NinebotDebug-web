@@ -42,7 +42,7 @@ import {
 } from '../services/battery-diag'
 import RiskDialog from '../components/RiskDialog.vue'
 
-const VERSION = '0.9.7'
+const VERSION = '0.9.8'
 const RISK_PHRASE = '我已阅读以上内容并同意继续使用'
 
 const { state, client, pair, disconnect, pushLog, clearLogs } = useClient()
@@ -533,7 +533,7 @@ async function startBatteryDiag(): Promise<void> {
   if (!state.authenticated) return pushToast('请先连接并完成认证', 'warn')
   diagBusy.value = true
   diagDone.value = 0
-  diagTotal.value = 30
+  diagTotal.value = 41
   diagCurrent.value = '准备只读扫描…'
   try {
     const report = await runBatteryDiag(
@@ -1021,7 +1021,7 @@ onBeforeUnmount(() => stopScan())
         <span class="right"><span class="chip ok">只读 · 零写入</span></span>
       </div>
       <p class="muted" style="margin: 0">
-        针对 A35+ / 4813 换 4825 锂电容量打架排查：安全只读仪表 (0x01)、原厂锂电 BMS (0x22/0x07)、BFG (0x10) 与中控 (0x09)，单个寄存器超时不会断开连接。
+        针对 A35+ / 4813 换 4825 锂电容量打架排查：安全只读仪表 (0x01)、0x07/0x22 BMS 单串电芯、BFG (0x10)、中控 (0x09) 与控制器 (0x02)，单个寄存器超时不会断开连接。
       </p>
 
       <div v-if="diagBusy || diagCurrent" class="progress">
@@ -1062,12 +1062,25 @@ onBeforeUnmount(() => stopScan())
           </div>
           <div class="k">BMS / 仪表电量</div>
           <div class="v">{{ fmtPct(diagSummary.bmsSoc) }} / {{ fmtPct(diagSummary.disSoc) }}</div>
-          <div class="k">BMS / 仪表电压</div>
+          <div class="k">BMS / 仪表总压</div>
           <div class="v">
-            {{ fmtV(diagSummary.bmsVoltageV) }} / {{ fmtV(diagSummary.disVoltageV ?? diagSummary.disBusVoltageV) }}
+            {{ fmtV(diagSummary.bmsVoltageV) }} / {{ fmtV(diagSummary.disBusVoltageV ?? diagSummary.disVoltageV) }}
+          </div>
+          <div class="k">BMS 标称 / SOH</div>
+          <div class="v">
+            {{ diagSummary.bmsDesignVoltageV !== null ? `${diagSummary.bmsDesignVoltageV.toFixed(1)}V` : '—' }} /
+            {{ fmtPct(diagSummary.bmsSoh) }}
           </div>
           <div class="k">BMS 设计 / 满充</div>
           <div class="v">{{ fmtAh(diagSummary.bmsDesignMah) }} / {{ fmtAh(diagSummary.bmsFullMah) }}</div>
+          <div class="k">电芯串数 / 压差</div>
+          <div class="v">
+            {{
+              diagSummary.bmsCellsMv.length > 0
+                ? `${diagSummary.bmsCellsMv.length} 串 · 压差 ${diagSummary.cellDeltaMv} mV`
+                : '未读出'
+            }}
+          </div>
           <div class="k">仪表剩余 / 反推</div>
           <div class="v">
             {{ diagSummary.disRemMah !== null ? `${diagSummary.disRemMah} mAh` : '—' }} / {{ fmtAh(diagSummary.disInferredFullMah) }}
@@ -1163,13 +1176,14 @@ onBeforeUnmount(() => stopScan())
         <span>模块</span>
         <select v-model.number="probeModule" class="input">
           <option :value="1">0x01 仪表 (DIS)</option>
+          <option :value="2">0x02 控制器 (MCU 电自)</option>
           <option :value="4">0x04 蓝牙 (BLE)</option>
+          <option :value="7">0x07 锂电 BMS1 (A/B/C/E/N)</option>
           <option :value="9">0x09 中控 (VCU)</option>
           <option :value="16">0x10 计量板 (BFG)</option>
-          <option :value="32">0x20 控制器 (MCU)</option>
-          <option :value="34">0x22 锂电 (BMS1)</option>
+          <option :value="32">0x20 控制器 (MCU 滑板车)</option>
+          <option :value="34">0x22 锂电 BMS1 (0x22)</option>
           <option :value="35">0x23 彩屏/BMS2</option>
-          <option :value="7">0x07 旧版 BMS1</option>
         </select>
       </label>
       <div class="row two" style="margin-top: 8px">
