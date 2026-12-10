@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   BMS07_FALLBACK_PROBES,
   BMS22_PROBES,
@@ -350,5 +350,32 @@ describe('NinebotBleClient A35+ 扩展边界', () => {
     })
     expect(matchesScanFilter('RandomBLE', 'all')).toBe(true)
     expect(matchesScanFilter(undefined, 'all')).toBe(true)
+  })
+
+  it('useClient 导出实例不覆盖原型方法，调用不会栈溢出', async () => {
+    const store = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v))
+      },
+      removeItem: (k: string) => {
+        store.delete(k)
+      },
+      clear: () => store.clear(),
+    })
+    try {
+      const { client } = await import('../src/composables/useClient')
+      client.setAuthBoardMode('0x04')
+      expect(client.getAuthBoardMode()).toBe('0x04')
+      client.setAuthBoardMode('auto')
+      expect(client.getAuthBoardMode()).toBe('auto')
+      expect(client.getGattSummary()).toBeNull()
+      const res = await client.probeRegister(0x22, 0x32, 2)
+      expect(res.ok).toBe(false)
+      expect(res.reason).toBe('disconnected')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })
