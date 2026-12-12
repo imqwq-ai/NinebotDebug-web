@@ -36,13 +36,19 @@ import { loadBackups, loadSecrets, saveBackup } from '../services/storage'
 import { runSelfTest, type TestResult } from '../services/selftest'
 import {
   decodeRegisterPreview,
+  formatBmsScanReportText,
+  formatChargeLogText,
   formatDiagReportText,
+  readChargingSample,
   runBatteryDiag,
+  scanBmsRegisters,
   type BatteryDiagReport,
+  type BmsScanReport,
+  type ChargeSample,
 } from '../services/battery-diag'
 import RiskDialog from '../components/RiskDialog.vue'
 
-const VERSION = '0.9.8'
+const VERSION = '0.9.9'
 const RISK_PHRASE = '我已阅读以上内容并同意继续使用'
 
 const { state, client, pair, disconnect, pushLog, clearLogs } = useClient()
@@ -284,6 +290,8 @@ async function doPair(): Promise<void> {
 }
 
 function doDisconnect(): void {
+  stopChargeMonitor()
+  stopBmsHiddenScan()
   disconnect()
   pushLog('已主动断开车辆', 'warn')
 }
@@ -354,11 +362,13 @@ function pickModel(id: string): void {
 function startFlash(): void {
   if (!selected.value) return pushToast('先选择固件', 'warn')
   if (!state.authenticated) return pushToast('先连接并认证', 'warn')
+  if (anyBleBusy.value) return pushToast('请先等待或停止当前蓝牙任务', 'warn')
   flashConfirmOpen.value = true
 }
 
 async function doFlash(): Promise<void> {
   if (!selected.value) return
+  if (anyBleBusy.value) return pushToast('请先等待或停止当前蓝牙任务', 'warn')
   flashConfirmOpen.value = false
   flashBusy.value = true
   flashPercent.value = 0
@@ -413,6 +423,7 @@ const payload = computed(() => {
 
 async function sendLights(): Promise<void> {
   if (!state.authenticated) return pushToast('先连接并认证', 'warn')
+  if (anyBleBusy.value) return pushToast('请先等待或停止当前蓝牙任务', 'warn')
   lightsBusy.value = true
   try {
     await client.setHandleRgbColors(payload.value, payload.value.slice(), {
@@ -468,6 +479,8 @@ const targetProfile = computed(() => encodeProfile(capacityIndex.value, voltageC
 const bfgDirty = computed(() => !!bfg.value && bfg.value.profile !== targetProfile.value)
 
 async function readBfg(): Promise<void> {
+  if (!state.authenticated) return pushToast('先连接并认证', 'warn')
+  if (anyBleBusy.value) return pushToast('请先等待或停止当前蓝牙任务', 'warn')
   bfgBusy.value = true
   try {
     const st = await client.readBfgState()
@@ -484,12 +497,14 @@ async function readBfg(): Promise<void> {
 }
 
 function openWriteConfirm(): void {
+  if (anyBleBusy.value) return pushToast('请先等待或停止当前蓝牙任务', 'warn')
   if (!bfg.value) return pushToast('请先读取当前状态', 'warn')
   if (!bfgDirty.value) return pushToast('与当前档位相同，无需写入', 'warn')
   bfgConfirmOpen.value = true
 }
 
 async function doWrite(): Promise<void> {
+  if (anyBleBusy.value) return pushToast('请先等待或停止当前蓝牙任务', 'warn')
   bfgConfirmOpen.value = false
   bfgBusy.value = true
   try {
@@ -525,12 +540,74 @@ const diagPercent = computed(() =>
 const diagSummary = computed(() => diagReport.value?.summary ?? null)
 const diagOkCount = computed(() => diagReport.value?.entries.filter((e) => e.ok).length ?? 0)
 
+/* ------------------------------------------------------------ 0x07 隐藏寄存器扫描 & 99% 充电实时监测 */
+const bmsScanBusy = ref(false)
+const bmsScanDone = ref(0)
+const bmsScanTotal = ref(0)
+const bmsScanCurrent = ref('')
+const bmsScanReport = ref<BmsScanReport | null>(null)
+const bmsScanStopFlag = ref(false)
+
+const bmsScanPercent = computed(() =>
+  bmsScanTotal.value > 0 ? Math.min(100, Math.round((bmsScanDone.value * 100) / bmsScanTotal.value)) : 0,
+)
+
+const chargeMonActive = ref(false)
+const chargeMonPolling = ref(false)
+const chargeSamples = ref<ChargeSample[]>([])
+let chargeTimer: ReturnType<typeof setTimeout> | null = null
+const latestChargeSample = computed(() => chargeSamples.value[0] ?? null)
+
+const anyBleBusy = computed(
+  () =>
+    diagBusy.value ||
+    bmsScanBusy.value ||
+    chargeMonActive.value ||
+    busy.value ||
+    bfgBusy.value ||
+    flashBusy.value ||
+    lightsBusy.value,
+)
+
 const fmtV = (v: number | null): string => (v !== null ? `${v.toFixed(2)}V` : '—')
 const fmtAh = (mah: number | null): string => (mah !== null ? `${(mah / 1000).toFixed(1)} Ah` : '—')
 const fmtPct = (p: number | null): string => (p !== null ? `${p}%` : '—')
+const fmtAmp = (a: number | null): string => (a !== null ? `${a.toFixed(2)}A` : '—')
+
+const diagMetaNow = () => ({
+  serial: state.identity?.serial ?? null,
+  modelName: modelName.value,
+  authBoard: state.identity?.authBoard ?? null,
+  appVersion: VERSION,
+  gatt: client.getGattSummary(),
+})
+
+async function copyTextToClipboard(text: string, okMsg: string): Promise<void> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+    } else {
+      throw new Error('clipboard api unavailable')
+    }
+    pushToast(okMsg, 'ok')
+  } catch {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.top = '-9999px'
+    document.body.appendChild(ta)
+    ta.focus()
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    pushToast(ok ? okMsg : '复制失败，请从日志查看', ok ? 'ok' : 'warn', 4000)
+  }
+}
 
 async function startBatteryDiag(): Promise<void> {
   if (!state.authenticated) return pushToast('请先连接并完成认证', 'warn')
+  if (anyBleBusy.value) return pushToast('请先等待或停止当前蓝牙任务', 'warn')
   diagBusy.value = true
   diagDone.value = 0
   diagTotal.value = 41
@@ -538,13 +615,7 @@ async function startBatteryDiag(): Promise<void> {
   try {
     const report = await runBatteryDiag(
       (mod, idx, len, timeoutMs) => client.probeRegister(mod, idx, len, timeoutMs),
-      {
-        serial: state.identity?.serial ?? null,
-        modelName: modelName.value,
-        authBoard: state.identity?.authBoard ?? null,
-        appVersion: VERSION,
-        gatt: client.getGattSummary(),
-      },
+      diagMetaNow(),
       {
         onProgress: (done, total, label) => {
           diagDone.value = done
@@ -569,28 +640,138 @@ async function startBatteryDiag(): Promise<void> {
 
 async function copyDiagReport(): Promise<void> {
   if (!diagReport.value) return
-  const text = formatDiagReportText(diagReport.value)
+  await copyTextToClipboard(formatDiagReportText(diagReport.value), '已复制脱敏诊断报告')
+}
+
+async function startBmsHiddenScan(): Promise<void> {
+  if (!state.authenticated) return pushToast('请先连接并完成认证', 'warn')
+  if (anyBleBusy.value) return pushToast('请先等待或停止当前蓝牙任务', 'warn')
+  bmsScanBusy.value = true
+  bmsScanStopFlag.value = false
+  bmsScanDone.value = 0
+  bmsScanTotal.value = 48
+  bmsScanCurrent.value = '准备扫描 0x07 隐藏寄存器…'
+  const mod = diagSummary.value?.bmsModule ?? 0x07
   try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text)
-    } else {
-      throw new Error('clipboard api unavailable')
-    }
-    pushToast('已复制脱敏诊断报告', 'ok')
-  } catch {
-    const ta = document.createElement('textarea')
-    ta.value = text
-    ta.setAttribute('readonly', '')
-    ta.style.position = 'fixed'
-    ta.style.top = '-9999px'
-    document.body.appendChild(ta)
-    ta.focus()
-    ta.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    pushToast(ok ? '已复制脱敏诊断报告' : '复制失败，请从日志查看', ok ? 'ok' : 'warn', 4000)
+    const report = await scanBmsRegisters(
+      (m, idx, len, timeoutMs) => client.probeRegister(m, idx, len, timeoutMs),
+      mod,
+      diagMetaNow(),
+      {
+        onProgress: (done, total, label) => {
+          bmsScanDone.value = done
+          bmsScanTotal.value = total
+          bmsScanCurrent.value = label
+        },
+        onLog: (msg, level = 'info') => pushLog(msg, level),
+        shouldStop: () => bmsScanStopFlag.value,
+      },
+    )
+    bmsScanReport.value = report
+    pushToast(
+      report.abortedDisconnected
+        ? '扫描因断连中断'
+        : report.aborted
+          ? `扫描已停止（命中 ${report.hits.length} 项）`
+          : `隐藏寄存器扫描完成：命中 ${report.hits.length} 项`,
+      report.abortedDisconnected ? 'warn' : 'ok',
+      4000,
+    )
+  } catch (error) {
+    pushToast(`隐藏扫描异常：${(error as Error).message}`, 'error', 5000)
+  } finally {
+    bmsScanBusy.value = false
   }
 }
+
+function stopBmsHiddenScan(): void {
+  if (!bmsScanBusy.value) return
+  bmsScanStopFlag.value = true
+  bmsScanCurrent.value = '正在停止…'
+}
+
+async function copyBmsScanReport(): Promise<void> {
+  if (!bmsScanReport.value) return
+  await copyTextToClipboard(formatBmsScanReportText(bmsScanReport.value), '已复制 0x07 隐藏扫描报告')
+}
+
+async function pollChargeOnce(): Promise<void> {
+  if (!chargeMonActive.value || !state.authenticated) {
+    stopChargeMonitor()
+    return
+  }
+  if (chargeMonPolling.value) return
+  chargeMonPolling.value = true
+  const mod = diagSummary.value?.bmsModule ?? 0x07
+  try {
+    const sample = await readChargingSample(
+      (m, idx, len, timeoutMs) => client.probeRegister(m, idx, len, timeoutMs),
+      mod,
+    )
+    chargeSamples.value = [sample, ...chargeSamples.value].slice(0, 60)
+    if (sample.disconnected || !state.authenticated) {
+      stopChargeMonitor()
+      pushToast('蓝牙已断开，停止充电监测', 'warn', 4000)
+      return
+    }
+    if (chargeMonActive.value) {
+      chargeTimer = setTimeout(() => {
+        void pollChargeOnce()
+      }, 5000)
+    }
+  } catch (error) {
+    pushLog(`[charge-mon] 采样失败：${(error as Error).message}`, 'warn')
+    if (chargeMonActive.value && state.authenticated) {
+      chargeTimer = setTimeout(() => {
+        void pollChargeOnce()
+      }, 5000)
+    } else {
+      stopChargeMonitor()
+    }
+  } finally {
+    chargeMonPolling.value = false
+  }
+}
+
+function startChargeMonitor(): void {
+  if (!state.authenticated) return pushToast('请先连接并完成认证', 'warn')
+  if (anyBleBusy.value) return pushToast('请先等待或停止当前蓝牙任务', 'warn')
+  chargeMonActive.value = true
+  pushLog('[charge-mon] 开启 99% 实时充电监测（每 5 秒只读采样）', 'info')
+  pushToast('已开启 99% 实时充电监测', 'ok')
+  void pollChargeOnce()
+}
+
+function stopChargeMonitor(): void {
+  if (chargeTimer) {
+    clearTimeout(chargeTimer)
+    chargeTimer = null
+  }
+  if (chargeMonActive.value) {
+    chargeMonActive.value = false
+    pushLog('[charge-mon] 已停止实时充电监测', 'info')
+  }
+}
+
+function clearChargeSamples(): void {
+  chargeSamples.value = []
+}
+
+async function copyChargeLog(): Promise<void> {
+  if (chargeSamples.value.length === 0) return
+  const chronological = [...chargeSamples.value].reverse()
+  await copyTextToClipboard(formatChargeLogText(chronological, diagMetaNow()), '已复制充电监测记录')
+}
+
+watch(
+  () => state.authenticated,
+  (ok) => {
+    if (!ok) {
+      stopChargeMonitor()
+      stopBmsHiddenScan()
+    }
+  },
+)
 
 /* ------------------------------------------------------------ 调试台 */
 const probeModule = ref(0x01)
@@ -722,7 +903,11 @@ if (import.meta.env.DEV) {
   }
 }
 
-onBeforeUnmount(() => stopScan())
+onBeforeUnmount(() => {
+  stopScan()
+  stopChargeMonitor()
+  stopBmsHiddenScan()
+})
 </script>
 
 <template>
@@ -962,7 +1147,7 @@ onBeforeUnmount(() => stopScan())
       <button
         class="btn danger block tall"
         style="margin-top: 10px"
-        :disabled="!state.authenticated || flashBusy || !selected"
+        :disabled="!state.authenticated || anyBleBusy || !selected"
         @click="startFlash"
       >
         {{ flashBusy ? '刷写中…' : `刷写 ${selected ? selected.label.name : '固件'}` }}
@@ -984,7 +1169,7 @@ onBeforeUnmount(() => stopScan())
           <div class="sub mono">{{ toHex(payload) }}</div>
         </div>
         <input v-model="lightColor" type="color" class="color-mini" />
-        <button class="btn sm" :disabled="!state.authenticated || lightsBusy" @click="sendLights">发送</button>
+        <button class="btn sm" :disabled="!state.authenticated || anyBleBusy" @click="sendLights">发送</button>
       </div>
 
       <div class="swatches">
@@ -1021,7 +1206,7 @@ onBeforeUnmount(() => stopScan())
         <span class="right"><span class="chip ok">只读 · 零写入</span></span>
       </div>
       <p class="muted" style="margin: 0">
-        针对 A35+ / 4813 换 4825 锂电容量打架排查：安全只读仪表 (0x01)、0x07/0x22 BMS 单串电芯、BFG (0x10)、中控 (0x09) 与控制器 (0x02)，单个寄存器超时不会断开连接。
+        针对 A35+ / 4813 换 4825 锂电容量打架与「99% 充好几小时」排查：安全只读仪表 (0x01)、0x07/0x22 BMS 单串电芯、BFG (0x10)、中控 (0x09) 与控制器 (0x02)，并内置 0x07 隐藏电芯扫描与 99% 充电实时监测。
       </p>
 
       <div v-if="diagBusy || diagCurrent" class="progress">
@@ -1034,7 +1219,7 @@ onBeforeUnmount(() => stopScan())
       <div class="row btns" style="margin-top: 10px">
         <button
           class="btn primary"
-          :disabled="!state.authenticated || diagBusy || busy || bfgBusy || flashBusy"
+          :disabled="!state.authenticated || anyBleBusy"
           @click="startBatteryDiag"
         >
           {{ diagBusy ? '诊断中…' : diagReport ? '重新全景诊断' : '开始全景诊断' }}
@@ -1073,6 +1258,11 @@ onBeforeUnmount(() => stopScan())
           </div>
           <div class="k">BMS 设计 / 满充</div>
           <div class="v">{{ fmtAh(diagSummary.bmsDesignMah) }} / {{ fmtAh(diagSummary.bmsFullMah) }}</div>
+          <div class="k">BMS 温度 / 循环</div>
+          <div class="v">
+            {{ diagSummary.bmsTempC ? `${diagSummary.bmsTempC[0]}℃ / ${diagSummary.bmsTempC[1]}℃` : '—' }} ·
+            {{ diagSummary.bmsCycles !== null ? `${diagSummary.bmsCycles} 次` : '—' }}
+          </div>
           <div class="k">电芯串数 / 压差</div>
           <div class="v">
             {{
@@ -1080,6 +1270,11 @@ onBeforeUnmount(() => stopScan())
                 ? `${diagSummary.bmsCellsMv.length} 串 · 压差 ${diagSummary.cellDeltaMv} mV`
                 : '未读出'
             }}
+          </div>
+          <div class="k">仪表能量 / 反推满电</div>
+          <div class="v">
+            {{ diagSummary.disEnergyWh !== null ? `${diagSummary.disEnergyWh} Wh` : '—' }} /
+            {{ diagSummary.disInferredFullWh !== null ? `${diagSummary.disInferredFullWh} Wh` : '—' }}
           </div>
           <div class="k">仪表剩余 / 反推</div>
           <div class="v">
@@ -1109,12 +1304,131 @@ onBeforeUnmount(() => stopScan())
               </div>
               <div class="diag-v">
                 <div class="diag-val">{{ e.decoded }}</div>
-                <div v-if="e.rawHex" class="diag-hex mono">{{ e.rawHex }} · {{ e.elapsedMs }}ms</div>
+                <div v-if="e.rawHex" class="diag-hex mono">
+                  {{ e.maskRawHex ? '[masked]' : e.rawHex }} · {{ e.elapsedMs }}ms
+                </div>
               </div>
             </div>
           </div>
         </details>
       </template>
+
+      <details class="subfold">
+        <summary>进阶只读工具：99% 充电监测 &amp; 0x07 隐藏电芯扫描</summary>
+        <div class="subfold-body">
+          <!-- 1. 99% 充电实时监测 -->
+          <div>
+            <div style="font-size: 13px; font-weight: 600">99% 充电实时监测（只读 · 每 5 秒采样）</div>
+            <p class="muted" style="margin: 3px 0 8px">
+              插着充电器卡在 99% 时开启，持续观察 BMS 实时总压、电流 (0x33)、剩余/满充 mAh 与仪表预计充满时间。
+            </p>
+            <div class="row btns">
+              <button
+                v-if="!chargeMonActive"
+                class="btn primary sm"
+                :disabled="!state.authenticated || anyBleBusy"
+                @click="startChargeMonitor"
+              >
+                开始监测
+              </button>
+              <button v-else class="btn sm" @click="stopChargeMonitor">停止监测</button>
+              <button class="btn sm" :disabled="chargeSamples.length === 0" @click="copyChargeLog">
+                复制监测记录
+              </button>
+              <button
+                class="btn sm"
+                :disabled="chargeSamples.length === 0 || chargeMonActive"
+                @click="clearChargeSamples"
+              >
+                清空
+              </button>
+            </div>
+
+            <div v-if="latestChargeSample" class="diag-finding info" style="margin-top: 8px">
+              <div class="diag-finding-title">
+                最新采样 {{ latestChargeSample.timeLabel }} · SOC
+                {{ fmtPct(latestChargeSample.bmsSoc) }}/{{ fmtPct(latestChargeSample.disSoc) }}
+              </div>
+              <div class="diag-finding-detail mono">
+                BMS {{ fmtV(latestChargeSample.bmsVoltV) }} · 仪表 {{ fmtV(latestChargeSample.disVoltV) }} · 电流
+                {{ fmtAmp(latestChargeSample.bmsCurrentA) }} · 容量
+                {{ latestChargeSample.bmsRemMah ?? '—' }}/{{ latestChargeSample.bmsFullMah ?? '—' }}mAh · 充满
+                {{ latestChargeSample.disTimeFullMin !== null ? `${latestChargeSample.disTimeFullMin}min` : '未充电/—' }}
+              </div>
+            </div>
+
+            <div v-if="chargeSamples.length > 0" class="diag-table" style="margin-top: 6px">
+              <div v-for="(s, idx) in chargeSamples" :key="`${s.timestamp}-${idx}`" class="diag-row">
+                <div class="diag-k">
+                  <div class="diag-addr mono">{{ s.timeLabel }}</div>
+                  <div class="diag-lbl">
+                    SOC {{ fmtPct(s.bmsSoc) }}/{{ fmtPct(s.disSoc) }} · 充满
+                    {{ s.disTimeFullMin !== null ? `${s.disTimeFullMin}min` : '未充电/—' }}
+                  </div>
+                </div>
+                <div class="diag-v mono">
+                  <div class="diag-val">
+                    {{ fmtV(s.bmsVoltV) }} · {{ fmtAmp(s.bmsCurrentA) }}
+                  </div>
+                  <div class="diag-hex">
+                    {{ s.bmsRemMah ?? '—' }}/{{ s.bmsFullMah ?? '—' }} mAh
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 2. 0x07 隐藏寄存器扫描 -->
+          <div style="margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line)">
+            <div style="font-size: 13px; font-weight: 600">0x07 隐藏寄存器扫描（找单串电芯电压）</div>
+            <p class="muted" style="margin: 3px 0 8px">
+              当 0x40 超时时，只读探测 0x07 隐藏寄存器段（遇疑似电芯电压会自动展开 16 串），用于确认压差与串数。
+            </p>
+            <div v-if="bmsScanBusy || bmsScanCurrent" class="progress">
+              <div class="bar" :style="{ width: bmsScanPercent + '%' }" />
+            </div>
+            <p v-if="bmsScanBusy" class="muted" style="margin: 0 0 6px">
+              正在扫描 ({{ bmsScanDone }}/{{ bmsScanTotal }})：{{ bmsScanCurrent }}
+            </p>
+            <div class="row btns">
+              <button
+                v-if="!bmsScanBusy"
+                class="btn primary sm"
+                :disabled="!state.authenticated || anyBleBusy"
+                @click="startBmsHiddenScan"
+              >
+                开始扫描 0x07
+              </button>
+              <button v-else class="btn sm" @click="stopBmsHiddenScan">停止扫描</button>
+              <button class="btn sm" :disabled="!bmsScanReport" @click="copyBmsScanReport">
+                复制扫描结果
+              </button>
+            </div>
+
+            <div v-if="bmsScanReport" style="margin-top: 8px">
+              <p class="muted" style="margin: 0 0 6px">
+                命中 {{ bmsScanReport.hits.length }} / 探测 {{ bmsScanReport.probedCount }} 项
+              </p>
+              <div v-if="bmsScanReport.hits.length > 0" class="diag-table">
+                <div v-for="h in bmsScanReport.hits" :key="h.index" class="diag-row">
+                  <div class="diag-k">
+                    <div class="diag-addr mono">
+                      0x{{ bmsScanReport.module.toString(16).padStart(2, '0') }}:0x{{ h.index.toString(16).padStart(2, '0') }}
+                    </div>
+                    <div class="diag-lbl">
+                      {{ h.note || '常规寄存器' }}
+                    </div>
+                  </div>
+                  <div class="diag-v mono">
+                    <div class="diag-val">u16={{ h.u16 }} · i16={{ h.i16 }}</div>
+                    <div class="diag-hex">hex={{ h.rawHex }} · {{ h.elapsedMs }}ms</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </details>
     </section>
 
     <!-- 电池 -->
@@ -1156,9 +1470,9 @@ onBeforeUnmount(() => stopScan())
       </div>
 
       <div class="row btns" style="margin-top: 10px">
-        <button class="btn" :disabled="!state.authenticated || bfgBusy || diagBusy" @click="readBfg">读取</button>
+        <button class="btn" :disabled="!state.authenticated || anyBleBusy" @click="readBfg">读取</button>
         <button class="btn" :disabled="!bfg" @click="restoreBfg">恢复</button>
-        <button class="btn primary" :disabled="!state.authenticated || bfgBusy || diagBusy || !bfgDirty" @click="openWriteConfirm">
+        <button class="btn primary" :disabled="!state.authenticated || anyBleBusy || !bfgDirty" @click="openWriteConfirm">
           写入 0x{{ targetProfile.toString(16).toUpperCase() }}
         </button>
       </div>

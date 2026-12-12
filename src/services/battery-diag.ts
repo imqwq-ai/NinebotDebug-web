@@ -24,6 +24,7 @@ export interface DiagProbeDef {
   length: number
   label: string
   maskRawHex?: boolean
+  retryOnTimeout?: boolean
   decode: (data: Uint8Array) => string
 }
 
@@ -76,6 +77,7 @@ export interface DiagSummary {
   disBusVoltageV: number | null
   disRemMah: number | null
   disEnergyWh: number | null
+  disInferredFullWh: number | null
   disLeftKm: number | null
   disEstRaw: number | null
   disVoltageCfgRaw: number | null
@@ -116,6 +118,54 @@ export interface DiagHooks {
   onLog?: (message: string, level?: 'info' | 'ok' | 'warn' | 'error') => void
   paceMs?: number
   timeoutMs?: number
+  bmsRetries?: number
+}
+
+export interface BmsScanHit {
+  index: number
+  length: number
+  rawHex: string
+  u16: number
+  i16: number
+  bytes: [number, number]
+  looksLikeCellMv: boolean
+  looksLikeTemp: boolean
+  note: string
+  elapsedMs: number
+}
+
+export interface BmsScanReport {
+  timestamp: string
+  module: number
+  meta: DiagMeta
+  probedCount: number
+  hits: BmsScanHit[]
+  aborted: boolean
+  abortedDisconnected: boolean
+}
+
+export interface BmsScanHooks {
+  onProgress?: (done: number, total: number, label: string) => void
+  onLog?: (message: string, level?: 'info' | 'ok' | 'warn' | 'error') => void
+  shouldStop?: () => boolean
+  paceMs?: number
+  timeoutMs?: number
+}
+
+export interface ChargeSample {
+  timestamp: string
+  timeLabel: string
+  bmsModule: number
+  disSoc: number | null
+  bmsSoc: number | null
+  disVoltV: number | null
+  bmsVoltV: number | null
+  bmsCurrentA: number | null
+  bmsRemMah: number | null
+  bmsFullMah: number | null
+  disTimeFullMin: number | null
+  bmsTempC: [number, number] | null
+  disconnected: boolean
 }
 
 /* ------------------------------------------------------------------ */
@@ -212,6 +262,23 @@ function formatHexAndU16(data: Uint8Array): string {
   return `0x${toHex(data)} (${val})`
 }
 
+export function isPlausibleDualTemp(data: Uint8Array | null | undefined): boolean {
+  if (!data || data.length < 2) return false
+  const b0 = data[0]! & 0xff
+  const b1 = data[1]! & 0xff
+  if (b0 === 0 || b1 === 0) return false
+  const t1 = b0 - 20
+  const t2 = b1 - 20
+  return t1 >= -10 && t1 <= 80 && t2 >= -10 && t2 <= 80 && Math.abs(t1 - t2) <= 25
+}
+
+export function isPlausibleSoh07(data: Uint8Array | null | undefined): boolean {
+  if (!data || data.length < 2) return false
+  const lo = data[0]! & 0xff
+  const hi = data[1]! & 0xff
+  return hi === 0 && lo >= 1 && lo <= 100
+}
+
 function formatBmsTemp(data: Uint8Array): string {
   if (data.length === 0) return '—'
   if (data.length === 1) {
@@ -296,7 +363,7 @@ export const DIS_PROBES: DiagProbeDef[] = [
     module: 0x01,
     index: 0x1e,
     length: 2,
-    label: '仪表能量参数',
+    label: '仪表剩余能量 (Wh)',
     decode: (d) => {
       const v = readUintLE(d)
       return v === null ? '—' : `${v} Wh`
@@ -410,203 +477,236 @@ export const DIS_PROBES: DiagProbeDef[] = [
   },
 ]
 
-const buildFullBmsProbes = (module: number, prefix: string): DiagProbeDef[] => [
-  {
-    id: `${prefix}_soc`,
-    group: 'bms',
-    module,
-    index: 0x32,
-    length: 2,
-    label: 'BMS 电量 SOC',
-    decode: (d) => {
-      const v = readUintLE(d)
-      return v === null ? '—' : `${v}%`
+const buildFullBmsProbes = (module: number, prefix: string): DiagProbeDef[] => {
+  const isEmoped07 = module === 0x07
+  return [
+    {
+      id: `${prefix}_soc`,
+      group: 'bms',
+      module,
+      index: 0x32,
+      length: 2,
+      label: 'BMS 电量 SOC',
+      decode: (d) => {
+        const v = readUintLE(d)
+        return v === null ? '—' : `${v}%`
+      },
     },
-  },
-  {
-    id: `${prefix}_volt_34`,
-    group: 'bms',
-    module,
-    index: 0x34,
-    length: 2,
-    label: 'BMS 实时总压',
-    decode: formatVoltage01,
-  },
-  {
-    id: `${prefix}_volt_1a`,
-    group: 'bms',
-    module,
-    index: 0x1a,
-    length: 2,
-    label: 'BMS 标称设计电压',
-    decode: formatVoltage01,
-  },
-  {
-    id: `${prefix}_full_cap`,
-    group: 'bms',
-    module,
-    index: 0x19,
-    length: 2,
-    label: 'BMS 实际满充容量',
-    decode: formatBmsCapacity,
-  },
-  {
-    id: `${prefix}_design_cap`,
-    group: 'bms',
-    module,
-    index: 0x18,
-    length: 2,
-    label: 'BMS 工厂设计容量',
-    decode: formatBmsCapacity,
-  },
-  {
-    id: `${prefix}_rem_cap`,
-    group: 'bms',
-    module,
-    index: 0x31,
-    length: 2,
-    label: 'BMS 剩余容量',
-    decode: formatBmsCapacity,
-  },
-  {
-    id: `${prefix}_current`,
-    group: 'bms',
-    module,
-    index: 0x33,
-    length: 2,
-    label: 'BMS 实时电流',
-    decode: (d) => {
-      const v = readInt16LE(d)
-      return v === null ? '—' : `${(v * 0.01).toFixed(2)} A`
+    {
+      id: `${prefix}_volt_34`,
+      group: 'bms',
+      module,
+      index: 0x34,
+      length: 2,
+      label: 'BMS 实时总压',
+      retryOnTimeout: isEmoped07,
+      decode: formatVoltage01,
     },
-  },
-  {
-    id: `${prefix}_temp`,
-    group: 'bms',
-    module,
-    index: 0x35,
-    length: 2,
-    label: 'BMS 温度',
-    decode: formatBmsTemp,
-  },
-  {
-    id: `${prefix}_soh`,
-    group: 'bms',
-    module,
-    index: 0x3b,
-    length: 2,
-    label: 'BMS 健康度 SOH',
-    decode: (d) => {
-      const v = readUintLE(d)
-      if (v === null) return '—'
-      return v <= 100 ? `${v}%` : `${v} (raw)`
+    {
+      id: `${prefix}_volt_1a`,
+      group: 'bms',
+      module,
+      index: 0x1a,
+      length: 2,
+      label: 'BMS 标称设计电压',
+      retryOnTimeout: isEmoped07,
+      decode: formatVoltage01,
     },
-  },
-  {
-    id: `${prefix}_balance`,
-    group: 'bms',
-    module,
-    index: 0x36,
-    length: 2,
-    label: 'BMS 均衡位掩码',
-    decode: formatHexAndU16,
-  },
-  {
-    id: `${prefix}_uv_state`,
-    group: 'bms',
-    module,
-    index: 0x37,
-    length: 2,
-    label: 'BMS 欠压状态位',
-    decode: formatHexAndU16,
-  },
-  {
-    id: `${prefix}_ov_state`,
-    group: 'bms',
-    module,
-    index: 0x38,
-    length: 2,
-    label: 'BMS 过压状态位',
-    decode: formatHexAndU16,
-  },
-  {
-    id: `${prefix}_status`,
-    group: 'bms',
-    module,
-    index: 0x30,
-    length: 2,
-    label: 'BMS 状态标志',
-    decode: formatHexAndU16,
-  },
-  {
-    id: `${prefix}_cycles`,
-    group: 'bms',
-    module,
-    index: 0x1b,
-    length: 2,
-    label: 'BMS 循环次数',
-    decode: (d) => {
-      const v = readUintLE(d)
-      return v === null ? '—' : `${v} 次`
+    {
+      id: `${prefix}_full_cap`,
+      group: 'bms',
+      module,
+      index: 0x19,
+      length: 2,
+      label: 'BMS 实际满充容量',
+      retryOnTimeout: isEmoped07,
+      decode: formatBmsCapacity,
     },
-  },
-  {
-    id: `${prefix}_chg_cnt`,
-    group: 'bms',
-    module,
-    index: 0x1c,
-    length: 2,
-    label: 'BMS 充电次数',
-    decode: (d) => {
-      const v = readUintLE(d)
-      return v === null ? '—' : `${v} 次`
+    {
+      id: `${prefix}_design_cap`,
+      group: 'bms',
+      module,
+      index: 0x18,
+      length: 2,
+      label: 'BMS 工厂设计容量',
+      retryOnTimeout: isEmoped07,
+      decode: formatBmsCapacity,
     },
-  },
-  {
-    id: `${prefix}_over_cnt`,
-    group: 'bms',
-    module,
-    index: 0x1f,
-    length: 2,
-    label: 'BMS 过充/过放次数',
-    decode: (d) => {
-      const v = readUintLE(d)
-      if (v === null) return '—'
-      return `过充 ${v & 0xff} / 过放 ${(v >>> 8) & 0xff}`
+    {
+      id: `${prefix}_rem_cap`,
+      group: 'bms',
+      module,
+      index: 0x31,
+      length: 2,
+      label: 'BMS 剩余容量',
+      retryOnTimeout: isEmoped07,
+      decode: formatBmsCapacity,
     },
-  },
-  {
-    id: `${prefix}_mfg_date`,
-    group: 'bms',
-    module,
-    index: 0x20,
-    length: 2,
-    label: 'BMS 生产日期',
-    decode: (d) => decodeManufactureDate(d) ?? formatHexAndU16(d),
-  },
-  {
-    id: `${prefix}_ver`,
-    group: 'bms',
-    module,
-    index: 0x17,
-    length: 2,
-    label: 'BMS 固件版本',
-    decode: formatHexAndU16,
-  },
-  {
-    id: `${prefix}_sn`,
-    group: 'bms',
-    module,
-    index: 0x10,
-    length: 14,
-    label: 'BMS 序列号',
-    maskRawHex: true,
-    decode: (d) => {
-      const sn = decodeAscii(d)
-      return sn ? maskSerial(sn) : '[non-ascii 14B]'
+    {
+      id: `${prefix}_current`,
+      group: 'bms',
+      module,
+      index: 0x33,
+      length: 2,
+      label: 'BMS 实时电流',
+      retryOnTimeout: isEmoped07,
+      decode: (d) => {
+        const v = readInt16LE(d)
+        return v === null ? '—' : `${(v * 0.01).toFixed(2)} A`
+      },
     },
-  },
-]
+    {
+      id: `${prefix}_temp`,
+      group: 'bms',
+      module,
+      index: 0x35,
+      length: 2,
+      label: isEmoped07 ? 'BMS 健康度/温度 (0x35)' : 'BMS 温度',
+      retryOnTimeout: isEmoped07,
+      decode: isEmoped07
+        ? (d) => {
+            if (isPlausibleDualTemp(d)) return formatBmsTemp(d)
+            if (isPlausibleSoh07(d)) return `${d[0]! & 0xff}% (SOH/健康度, raw ${d[0]! & 0xff})`
+            return formatHexAndU16(d)
+          }
+        : formatBmsTemp,
+    },
+    {
+      id: `${prefix}_soh`,
+      group: 'bms',
+      module,
+      index: 0x3b,
+      length: 2,
+      label: isEmoped07 ? 'BMS 扩展健康/镜像容 (0x3B)' : 'BMS 健康度 SOH',
+      retryOnTimeout: isEmoped07,
+      decode: isEmoped07
+        ? (d) => {
+            const v = readUintLE(d)
+            if (v === null) return '—'
+            if (v <= 100) return `${v}%`
+            if (v >= 500 && v <= 150000) return `${v} mAh (镜像剩余容量)`
+            return `${v} (raw)`
+          }
+        : (d) => {
+            const v = readUintLE(d)
+            if (v === null) return '—'
+            return v <= 100 ? `${v}%` : `${v} (raw)`
+          },
+    },
+    {
+      id: `${prefix}_balance`,
+      group: 'bms',
+      module,
+      index: 0x36,
+      length: 2,
+      label: isEmoped07 ? 'BMS 温度/均衡 (0x36)' : 'BMS 均衡位掩码',
+      retryOnTimeout: isEmoped07,
+      decode: isEmoped07
+        ? (d) => (isPlausibleDualTemp(d) ? formatBmsTemp(d) : formatHexAndU16(d))
+        : formatHexAndU16,
+    },
+    {
+      id: `${prefix}_uv_state`,
+      group: 'bms',
+      module,
+      index: 0x37,
+      length: 2,
+      label: 'BMS 欠压状态位',
+      decode: formatHexAndU16,
+    },
+    {
+      id: `${prefix}_ov_state`,
+      group: 'bms',
+      module,
+      index: 0x38,
+      length: 2,
+      label: 'BMS 过压状态位',
+      decode: formatHexAndU16,
+    },
+    {
+      id: `${prefix}_status`,
+      group: 'bms',
+      module,
+      index: 0x30,
+      length: 2,
+      label: 'BMS 状态标志',
+      decode: formatHexAndU16,
+    },
+    {
+      id: `${prefix}_cycles`,
+      group: 'bms',
+      module,
+      index: 0x1b,
+      length: 2,
+      label: 'BMS 循环次数',
+      retryOnTimeout: isEmoped07,
+      decode: (d) => {
+        const v = readUintLE(d)
+        return v === null ? '—' : `${v} 次`
+      },
+    },
+    {
+      id: `${prefix}_chg_cnt`,
+      group: 'bms',
+      module,
+      index: 0x1c,
+      length: 2,
+      label: 'BMS 充电次数',
+      retryOnTimeout: isEmoped07,
+      decode: (d) => {
+        const v = readUintLE(d)
+        return v === null ? '—' : `${v} 次`
+      },
+    },
+    {
+      id: `${prefix}_over_cnt`,
+      group: 'bms',
+      module,
+      index: 0x1f,
+      length: 2,
+      label: 'BMS 过充/过放次数',
+      retryOnTimeout: isEmoped07,
+      decode: (d) => {
+        const v = readUintLE(d)
+        if (v === null) return '—'
+        return `过充 ${v & 0xff} / 过放 ${(v >>> 8) & 0xff}`
+      },
+    },
+    {
+      id: `${prefix}_mfg_date`,
+      group: 'bms',
+      module,
+      index: 0x20,
+      length: 2,
+      label: 'BMS 生产日期',
+      decode: (d) => decodeManufactureDate(d) ?? formatHexAndU16(d),
+    },
+    {
+      id: `${prefix}_ver`,
+      group: 'bms',
+      module,
+      index: 0x17,
+      length: 2,
+      label: 'BMS 固件版本',
+      retryOnTimeout: isEmoped07,
+      decode: formatHexAndU16,
+    },
+    {
+      id: `${prefix}_sn`,
+      group: 'bms',
+      module,
+      index: 0x10,
+      length: 14,
+      label: 'BMS 序列号',
+      maskRawHex: true,
+      retryOnTimeout: isEmoped07,
+      decode: (d) => {
+        const sn = decodeAscii(d)
+        return sn ? maskSerial(sn) : '[non-ascii 14B]'
+      },
+    },
+  ]
+}
 
 export const BMS07_PROBES: DiagProbeDef[] = buildFullBmsProbes(0x07, 'bms07')
 export const BMS22_PROBES: DiagProbeDef[] = buildFullBmsProbes(0x22, 'bms22')
@@ -748,7 +848,11 @@ export const VCU_PROBES: DiagProbeDef[] = [
     index: 0x28,
     length: 14,
     label: '中控料号 (ECU PN)',
-    decode: (d) => decodeAscii(d) || `0x${toHex(d)}`,
+    maskRawHex: true,
+    decode: (d) => {
+      const sn = decodeAscii(d)
+      return sn ? maskSerial(sn) : '[non-ascii 14B]'
+    },
   },
 ]
 
@@ -803,6 +907,7 @@ export async function runBatteryDiag(
 ): Promise<BatteryDiagReport> {
   const paceMs = hooks.paceMs ?? 50
   const timeoutMs = hooks.timeoutMs ?? 1000
+  const bmsRetries = hooks.bmsRetries ?? 1
   const entries: DiagEntry[] = []
   let abortedDisconnected = false
 
@@ -815,7 +920,18 @@ export async function runBatteryDiag(
       total,
       `0x${def.module.toString(16).padStart(2, '0')}:0x${def.index.toString(16).padStart(2, '0')} ${def.label}`,
     )
-    const res = await prober(def.module, def.index, def.length, timeoutMs)
+    let res = await prober(def.module, def.index, def.length, timeoutMs)
+    if (!res.ok && res.reason === 'timeout' && def.retryOnTimeout && bmsRetries > 0) {
+      for (let attempt = 1; attempt <= bmsRetries; attempt++) {
+        await sleepMs(paceMs > 0 ? Math.min(paceMs + 30, 80) : 0)
+        hooks.onLog?.(
+          `[diag] 0x${def.module.toString(16).padStart(2, '0')}:0x${def.index.toString(16).padStart(2, '0')} 偶发超时，重试 #${attempt}…`,
+          'info',
+        )
+        res = await prober(def.module, def.index, def.length, timeoutMs)
+        if (res.ok || res.reason !== 'timeout') break
+      }
+    }
     done++
     if (done > total) total = done
     const rawBytes = res.ok && res.data ? res.data : null
@@ -863,10 +979,84 @@ export async function runBatteryDiag(
     return true
   }
 
+  const probeCellRangeFrom = async (module: number, prefix: string, base: number): Promise<void> => {
+    const isDefault40 = base === 0x40
+    const baseHex = base.toString(16).padStart(2, '0')
+    total++
+    const blkEntry = await probeOne({
+      id: isDefault40 ? `${prefix}_cells_blk13` : `${prefix}_cells_${baseHex}_blk`,
+      group: 'bms',
+      module,
+      index: base,
+      length: 26,
+      label: isDefault40 ? '电芯 #1–#13 电压块' : `扩展电芯 #1–#13 电压块 (0x${baseHex.toUpperCase()})`,
+      decode: (d) => {
+        const cells = decodeCellsBlock(d)
+        return cells.length
+          ? `${cells.length} 串 (${Math.min(...cells)}–${Math.max(...cells)} mV)`
+          : `0x${toHex(d)}`
+      },
+    })
+    if (abortedDisconnected) return
+
+    if (blkEntry.ok) {
+      // 续探 base+13..base+15 兼容 14/15/16 串磷酸铁锂，遇首个超时或无效电芯即停
+      for (let offset = 13; offset <= 15; offset++) {
+        const idx = base + offset
+        const cellNum = offset + 1
+        total++
+        const tail = await probeOne({
+          id: isDefault40 ? `${prefix}_cell_${cellNum}` : `${prefix}_cell_${baseHex}_${cellNum}`,
+          group: 'bms',
+          module,
+          index: idx,
+          length: 2,
+          label: isDefault40
+            ? `电芯 #${cellNum} 电压`
+            : `扩展电芯 #${cellNum} 电压 (0x${idx.toString(16).toUpperCase()})`,
+          decode: formatCellMv,
+        })
+        if (abortedDisconnected) return
+        if (!tail.ok) break
+        const mv = readUintLE(tail.rawBytes)
+        if (mv === null || mv < 1500 || mv > 4500) break
+      }
+    } else {
+      // 块读超时时退回逐串 2B 读取 base+1..base+15
+      let consecutiveTimeouts = 0
+      for (let offset = 1; offset <= 15; offset++) {
+        const idx = base + offset
+        const cellNum = offset + 1
+        const padNum = String(cellNum).padStart(2, '0')
+        total++
+        const cell = await probeOne({
+          id: isDefault40 ? `${prefix}_cell_${padNum}` : `${prefix}_cell_${baseHex}_${padNum}`,
+          group: 'bms',
+          module,
+          index: idx,
+          length: 2,
+          label: isDefault40
+            ? `电芯 #${cellNum} 电压`
+            : `扩展电芯 #${cellNum} 电压 (0x${idx.toString(16).toUpperCase()})`,
+          decode: formatCellMv,
+        })
+        if (abortedDisconnected) return
+        if (!cell.ok) {
+          consecutiveTimeouts++
+          if (offset > 12 || consecutiveTimeouts >= 2) break
+        } else {
+          consecutiveTimeouts = 0
+          const mv = readUintLE(cell.rawBytes)
+          if (offset > 12 && (mv === null || mv < 1500 || mv > 4500)) break
+        }
+      }
+    }
+  }
+
   const probeBmsCells = async (module: number): Promise<void> => {
     if (abortedDisconnected) return
     const prefix = module === 0x07 ? 'bms07' : 'bms22'
-    total += 2
+    total++
     const c1 = await probeOne({
       id: `${prefix}_cell_01`,
       group: 'bms',
@@ -874,98 +1064,34 @@ export async function runBatteryDiag(
       index: 0x40,
       length: 2,
       label: '电芯 #1 电压',
+      retryOnTimeout: module === 0x07,
       decode: formatCellMv,
     })
     if (abortedDisconnected) return
 
     if (c1.ok) {
-      const blkEntry = await probeOne({
-        id: `${prefix}_cells_blk13`,
-        group: 'bms',
-        module,
-        index: 0x40,
-        length: 26,
-        label: '电芯 #1–#13 电压块',
-        decode: (d) => {
-          const cells = decodeCellsBlock(d)
-          return cells.length
-            ? `${cells.length} 串 (${Math.min(...cells)}–${Math.max(...cells)} mV)`
-            : `0x${toHex(d)}`
-        },
-      })
-      if (abortedDisconnected) return
+      await probeCellRangeFrom(module, prefix, 0x40)
+      return
+    }
 
-      if (blkEntry.ok) {
-        // 续探 0x4D / 0x4E / 0x4F 兼容 14/15/16 串磷酸铁锂，遇首个超时或无效电芯即停
-        for (let idx = 0x4d; idx <= 0x4f; idx++) {
-          total++
-          const tail = await probeOne({
-            id: `${prefix}_cell_${idx - 0x40 + 1}`,
-            group: 'bms',
-            module,
-            index: idx,
-            length: 2,
-            label: `电芯 #${idx - 0x40 + 1} 电压`,
-            decode: formatCellMv,
-          })
-          if (abortedDisconnected) return
-          if (!tail.ok) break
-          const mv = readUintLE(tail.rawBytes)
-          if (mv === null || mv < 1500 || mv > 4500) break
-        }
-      } else {
-        // 块读超时时退回逐串 2B 读取 0x41..0x4F
-        let consecutiveTimeouts = 0
-        for (let idx = 0x41; idx <= 0x4f; idx++) {
-          total++
-          const cell = await probeOne({
-            id: `${prefix}_cell_${String(idx - 0x40 + 1).padStart(2, '0')}`,
-            group: 'bms',
-            module,
-            index: idx,
-            length: 2,
-            label: `电芯 #${idx - 0x40 + 1} 电压`,
-            decode: formatCellMv,
-          })
-          if (abortedDisconnected) return
-          if (!cell.ok) {
-            consecutiveTimeouts++
-            if (idx > 0x4c || consecutiveTimeouts >= 2) break
-          } else {
-            consecutiveTimeouts = 0
-            const mv = readUintLE(cell.rawBytes)
-            if (idx > 0x4c && (mv === null || mv < 1500 || mv > 4500)) break
-          }
-        }
-      }
-    } else {
-      // 0x40 无应答时尝试一次 0xA0 扩展电芯入口
-      const a0Head = await probeOne({
-        id: `${prefix}_cell_a0`,
+    // 0x40 无应答时尝试常见扩展电芯基址 [0x60, 0x80, 0xA0]
+    for (const base of [0x60, 0x80, 0xa0]) {
+      const baseHex = base.toString(16).padStart(2, '0')
+      total++
+      const headEntry = await probeOne({
+        id: `${prefix}_cell_${baseHex}`,
         group: 'bms',
         module,
-        index: 0xa0,
+        index: base,
         length: 2,
-        label: '扩展电芯 #1 (0xA0)',
+        label: `扩展电芯 #1 (0x${baseHex.toUpperCase()})`,
         decode: formatCellMv,
       })
       if (abortedDisconnected) return
-      if (a0Head.ok) {
-        total++
-        await probeOne({
-          id: `${prefix}_cells_a0_blk`,
-          group: 'bms',
-          module,
-          index: 0xa0,
-          length: 26,
-          label: '扩展电芯电压块 (0xA0)',
-          decode: (d) => {
-            const cells = decodeCellsBlock(d)
-            return cells.length
-              ? `${cells.length} 串 (${Math.min(...cells)}–${Math.max(...cells)} mV)`
-              : `0x${toHex(d)}`
-          },
-        })
+      const headMv = readUintLE(headEntry.rawBytes)
+      if (headEntry.ok && headMv !== null && headMv >= 1500 && headMv <= 4500) {
+        await probeCellRangeFrom(module, prefix, base)
+        break
       }
     }
   }
@@ -1107,55 +1233,79 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
   const bmsCurrRaw = bmsCurrEntry ? readInt16LE(bmsCurrEntry.rawBytes) : null
   const bmsCurrentA = bmsCurrRaw !== null ? bmsCurrRaw * 0.01 : null
 
-  const bmsSohRaw = bmsModule ? valOf(bmsModule, 0x3b) : null
-  const bmsSoh = bmsSohRaw !== null && bmsSohRaw <= 100 ? bmsSohRaw : null
+  const val3b = bmsModule ? valOf(bmsModule, 0x3b) : null
+  let bmsSoh: number | null = val3b !== null && val3b <= 100 ? val3b : null
 
   const bmsTempEntry = bmsModule ? findOk(bmsModule, 0x35) : undefined
+  const bmsBalanceEntry = bmsModule ? findOk(bmsModule, 0x36) : undefined
   let bmsTempC: [number, number] | null = null
-  if (bmsTempEntry?.rawBytes && bmsTempEntry.rawBytes.length >= 1) {
-    const t1 = (bmsTempEntry.rawBytes[0]! & 0xff) - 20
-    const t2 =
-      bmsTempEntry.rawBytes.length >= 2 ? (bmsTempEntry.rawBytes[1]! & 0xff) - 20 : t1
-    if (t1 >= -40 && t1 <= 120 && t2 >= -40 && t2 <= 120) {
-      bmsTempC = [t1, t2]
+  let bmsBalanceMask: number | null = bmsModule ? valOf(bmsModule, 0x36) : null
+
+  if (bmsModule === 0x07) {
+    if (bmsSoh === null && isPlausibleSoh07(bmsTempEntry?.rawBytes)) {
+      bmsSoh = bmsTempEntry!.rawBytes![0]! & 0xff
+    }
+    if (isPlausibleDualTemp(bmsBalanceEntry?.rawBytes)) {
+      bmsTempC = [
+        (bmsBalanceEntry!.rawBytes![0]! & 0xff) - 20,
+        (bmsBalanceEntry!.rawBytes![1]! & 0xff) - 20,
+      ]
+      bmsBalanceMask = null
+    } else if (isPlausibleDualTemp(bmsTempEntry?.rawBytes)) {
+      bmsTempC = [
+        (bmsTempEntry!.rawBytes![0]! & 0xff) - 20,
+        (bmsTempEntry!.rawBytes![1]! & 0xff) - 20,
+      ]
+    }
+  } else if (bmsTempEntry?.rawBytes && bmsTempEntry.rawBytes.length >= 1) {
+    if (bmsTempEntry.rawBytes.length >= 2) {
+      if (isPlausibleDualTemp(bmsTempEntry.rawBytes)) {
+        bmsTempC = [
+          (bmsTempEntry.rawBytes[0]! & 0xff) - 20,
+          (bmsTempEntry.rawBytes[1]! & 0xff) - 20,
+        ]
+      }
+    } else if ((bmsTempEntry.rawBytes[0]! & 0xff) !== 0) {
+      const t1 = (bmsTempEntry.rawBytes[0]! & 0xff) - 20
+      if (t1 >= -10 && t1 <= 80) {
+        bmsTempC = [t1, t1]
+      }
     }
   }
 
-  const bmsBalanceMask = bmsModule ? valOf(bmsModule, 0x36) : null
   const bmsMfgEntry = bmsModule ? findOk(bmsModule, 0x20) : undefined
   const bmsManufactureDate = bmsMfgEntry ? decodeManufactureDate(bmsMfgEntry.rawBytes) : null
 
-  // 提取电芯单体电压（优先快读块 0x40 >2B + 0x4D..0x4F，不重复计入 0x40 2B）
+  // 提取电芯单体电压（兼容 0x40 / 0x60 / 0x80 / 0xA0 基址，优先块读 + 尾部补齐，不重复计入首串）
   let bmsCellsMv: number[] = []
   if (bmsModule !== null) {
-    const blkEntry = findOk(bmsModule, 0x40, (e) => (e.rawBytes?.length ?? 0) > 2)
-    if (blkEntry?.rawBytes) {
-      bmsCellsMv = decodeCellsBlock(blkEntry.rawBytes)
-      for (let idx = 0x4d; idx <= 0x4f; idx++) {
-        const tail = findOk(bmsModule, idx)
-        const mv = readUintLE(tail?.rawBytes)
-        if (mv !== null && mv >= 1500 && mv <= 4500) {
-          bmsCellsMv.push(mv)
-        }
-      }
-    } else {
-      for (let idx = 0x40; idx <= 0x4f; idx++) {
-        const cell = findOk(bmsModule, idx, (e) => (e.rawBytes?.length ?? 0) <= 2)
-        const mv = readUintLE(cell?.rawBytes)
-        if (mv !== null && mv >= 1500 && mv <= 4500) {
-          bmsCellsMv.push(mv)
-        }
-      }
-      if (bmsCellsMv.length === 0) {
-        const a0Blk = findOk(bmsModule, 0xa0, (e) => (e.rawBytes?.length ?? 0) > 2)
-        if (a0Blk?.rawBytes) {
-          bmsCellsMv = decodeCellsBlock(a0Blk.rawBytes)
-        } else {
-          const a0Single = findOk(bmsModule, 0xa0)
-          const mv = readUintLE(a0Single?.rawBytes)
-          if (mv !== null && mv >= 1500 && mv <= 4500) {
-            bmsCellsMv = [mv]
+    for (const base of [0x40, 0x60, 0x80, 0xa0]) {
+      const blkEntry = findOk(bmsModule, base, (e) => (e.rawBytes?.length ?? 0) > 2)
+      if (blkEntry?.rawBytes) {
+        const cells = decodeCellsBlock(blkEntry.rawBytes)
+        if (cells.length > 0) {
+          bmsCellsMv = cells
+          for (let idx = base + 13; idx <= base + 15; idx++) {
+            const tail = findOk(bmsModule, idx)
+            const mv = readUintLE(tail?.rawBytes)
+            if (mv !== null && mv >= 1500 && mv <= 4500) {
+              bmsCellsMv.push(mv)
+            }
           }
+          break
+        }
+      } else {
+        const cells: number[] = []
+        for (let idx = base; idx <= base + 15; idx++) {
+          const cell = findOk(bmsModule, idx, (e) => (e.rawBytes?.length ?? 0) <= 2)
+          const mv = readUintLE(cell?.rawBytes)
+          if (mv !== null && mv >= 1500 && mv <= 4500) {
+            cells.push(mv)
+          }
+        }
+        if (cells.length > 0) {
+          bmsCellsMv = cells
+          break
         }
       }
     }
@@ -1181,6 +1331,13 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
 
   const disRemMah = valOf(0x01, 0x44)
   const disEnergyWh = valOf(0x01, 0x1e)
+  const refSoc = disSoc ?? bmsSoc
+  const disInferredFullWh =
+    disEnergyWh !== null && disEnergyWh > 0 && refSoc !== null && refSoc >= 10 && refSoc <= 100
+      ? Math.round(disEnergyWh / (refSoc / 100))
+      : disEnergyWh !== null && disEnergyWh > 0
+        ? disEnergyWh
+        : null
   const disLeftRaw = valOf(0x01, 0x25)
   const disLeftKm = disLeftRaw !== null ? disLeftRaw * 0.1 : null
   const disEstRaw = valOf(0x01, 0xaf)
@@ -1235,6 +1392,7 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
     disBusVoltageV,
     disRemMah,
     disEnergyWh,
+    disInferredFullWh,
     disLeftKm,
     disEstRaw,
     disVoltageCfgRaw,
@@ -1316,6 +1474,7 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
 
   // 4. 容量口径对比（4813 → 4825 打架排查核心）
   const bmsCap = bmsFullMah ?? bmsDesignMah
+  const disFullWh = disInferredFullWh ?? disEnergyWh
   if (
     disInferredFullMah !== null &&
     disInferredFullMah >= 10000 &&
@@ -1329,17 +1488,25 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
       detail: `仪表 0x44/0xB5 反推满容仅约 ${(disInferredFullMah / 1000).toFixed(1)} Ah（原 4813 口径），而 BMS 标称 ${(bmsCap / 1000).toFixed(1)} Ah。请保存并复制本诊断报告发回分析仪表/中控寄存器。`,
     })
   } else if (
-    disEnergyWh !== null &&
-    disEnergyWh >= 1000 &&
+    disFullWh !== null &&
+    disFullWh >= 1000 &&
     bmsFullMah !== null &&
     bmsFullMah > 0 &&
     bmsFullMah <= 19000
   ) {
-    const disAh = disEnergyWh / (bmsDesignVoltageV ?? 48)
+    const disAh = disFullWh / (bmsDesignVoltageV ?? 48)
+    const whDesc =
+      disEnergyWh !== null && refSoc !== null && refSoc < 100
+        ? `仪表 0x01:0x1E 当前剩余 ${disEnergyWh} Wh（按 ${refSoc}% 反推满电 ${disFullWh} Wh ≈ ${disAh.toFixed(1)} Ah）`
+        : `仪表 0x01:0x1E = ${disFullWh} Wh（约 ${disAh.toFixed(1)} Ah）`
     findings.push({
       level: 'warn',
       title: '仪表标称能量与 BMS 满充容量口径不一致',
-      detail: `仪表 0x01:0x1E = ${disEnergyWh} Wh（约 ${disAh.toFixed(1)} Ah），但 BMS 0x19 满充容量仅 ${(bmsFullMah / 1000).toFixed(2)} Ah。`,
+      detail: `${whDesc}，但 BMS 0x19 满充容量仅 ${(bmsFullMah / 1000).toFixed(2)} Ah${
+        bmsDesignMah !== null
+          ? `（设计容量 ${(bmsDesignMah / 1000).toFixed(1)} Ah 的 ${Math.round((bmsFullMah / bmsDesignMah) * 100)}%）`
+          : ''
+      }；两者相差较大时易出现「99% 长时间充不满」与掉电百分比虚快。`,
     })
   } else if (
     bmsFullMah !== null &&
@@ -1377,6 +1544,27 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
     })
   }
 
+  if (
+    bmsDesignMah !== null &&
+    bmsFullMah !== null &&
+    bmsDesignMah >= 20000 &&
+    bmsFullMah > 0 &&
+    bmsFullMah <= bmsDesignMah * 0.8 &&
+    !findings.some((f) => f.title === 'BMS 满充学习容量 (FCC) 明显偏低')
+  ) {
+    const ratioPct = Math.round((bmsFullMah / bmsDesignMah) * 100)
+    const remPct = bmsRemMah !== null ? Math.round((bmsRemMah / bmsFullMah) * 100) : null
+    findings.push({
+      level: 'warn',
+      title: 'BMS 满充学习容量 (FCC) 明显偏低',
+      detail: `BMS 设计容量 ${(bmsDesignMah / 1000).toFixed(1)} Ah，但实际满充容量 0x19 仅 ${(bmsFullMah / 1000).toFixed(2)} Ah（仅为设计的 ${ratioPct}%）${
+        bmsRemMah !== null && remPct !== null
+          ? `；当前剩余 ${(bmsRemMah / 1000).toFixed(2)} Ah ÷ ${(bmsFullMah / 1000).toFixed(2)} Ah ≈ ${remPct}%`
+          : ''
+      }。这会直接导致 99% 长时间充不满（库仑计提前数满或单串过压截断）；建议核对充电器规格后做 1 次 5–10%→绿灯后浮充 1–2h 的完整校准，若仍锁定低容则需排查单串衰减/压差。`,
+    })
+  }
+
   // 5. 满电 SOC vs 总压异常 / 化学体系核查
   if (bmsSoc !== null && bmsSoc >= 95 && bmsVoltageV !== null && bmsVoltageV < 51.5) {
     if (bmsCellsMv.length === 13) {
@@ -1398,6 +1586,19 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
         detail: `当前 SOC ${bmsSoc}%、总压 ${bmsVoltageV.toFixed(2)}V；未读出全部电芯串数前暂无法区分是 13 串三元欠充/锁容，还是 15 串磷酸铁锂正常静置电压。`,
       })
     }
+  } else if (
+    bmsSoc !== null &&
+    bmsSoc >= 85 &&
+    bmsSoc < 95 &&
+    bmsVoltageV !== null &&
+    bmsVoltageV < 50.8 &&
+    bmsCellsMv.length === 0
+  ) {
+    findings.push({
+      level: 'info',
+      title: `高电量段总压 (${bmsVoltageV.toFixed(2)}V @ ${bmsSoc}%)，需区分 15 串铁锂与 13 串三元`,
+      detail: `若为 15 串磷酸铁锂，约 ${(bmsVoltageV / 15).toFixed(3)} V/串 属正常静置平台；若铭牌为 13 串三元锂（约 ${(bmsVoltageV / 13).toFixed(3)} V/串），则实际电压偏低。可通过「0x07 隐藏寄存器扫描」进一步寻找单串电芯。`,
+    })
   }
 
   // 6. 单串压差检查
@@ -1501,10 +1702,10 @@ export function formatDiagReportText(report: BatteryDiagReport): string {
       `电芯单体 (${summary.bmsCellsMv.length} 串): 最低=${summary.cellMinMv}mV | 最高=${summary.cellMaxMv}mV | 压差=${summary.cellDeltaMv}mV | 逐串=[${summary.bmsCellsMv.join(', ')}]`,
     )
   } else {
-    lines.push('电芯单体: 未读出 (超时或固件未透传 0x40..0x4F)')
+    lines.push('电芯单体: 未读出 (超时或固件未透传 0x40/0x60/0x80/0xA0)')
   }
   lines.push(
-    `续航/能量: 仪表剩余=${summary.disLeftKm !== null ? `${summary.disLeftKm.toFixed(1)}km` : '—'} | 预估raw=${summary.disEstRaw ?? '—'} | 能量0x1E=${summary.disEnergyWh !== null ? `${summary.disEnergyWh}Wh` : '—'}`,
+    `续航/能量: 仪表剩余=${summary.disLeftKm !== null ? `${summary.disLeftKm.toFixed(1)}km` : '—'} | 预估raw=${summary.disEstRaw ?? '—'} | 剩余能量0x1E=${summary.disEnergyWh !== null ? `${summary.disEnergyWh}Wh` : '—'}${summary.disInferredFullWh !== null ? ` (反推满电 ${summary.disInferredFullWh}Wh)` : ''}`,
   )
   lines.push(
     `BFG (0x10): ${summary.bfgPresent ? `存在 profile=0x${(summary.bfgProfile ?? 0).toString(16).padStart(2, '0')} cap=${summary.bfgCapMah ?? '—'}mAh` : '未检测到'}`,
@@ -1524,3 +1725,291 @@ export function formatDiagReportText(report: BatteryDiagReport): string {
 
   return lines.join('\n')
 }
+
+/* ------------------------------------------------------------------ */
+/* 只读 0x07 隐藏寄存器扫描 & 99% 实时充电监测                          */
+/* ------------------------------------------------------------------ */
+
+export const BMS_HIDDEN_SCAN_INDICES: readonly number[] = [
+  0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x1a, 0x1c, 0x1d, 0x1e, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
+  0x27, 0x28, 0x29, 0x2a, 0x33, 0x39, 0x3a, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x50, 0x51,
+  0x58, 0x59, 0x60, 0x61, 0x70, 0x71, 0x80, 0x81, 0x8a, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0,
+]
+
+const CELL_BANK_HEADS = new Set<number>([0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0])
+
+export async function scanBmsRegisters(
+  prober: RegisterProber,
+  module = 0x07,
+  meta: DiagMeta = {},
+  hooks: BmsScanHooks = {},
+): Promise<BmsScanReport> {
+  const paceMs = hooks.paceMs ?? 40
+  const timeoutMs = hooks.timeoutMs ?? 750
+  const queue = [...BMS_HIDDEN_SCAN_INDICES]
+  const seen = new Set<number>(queue)
+  const hits: BmsScanHit[] = []
+  let probedCount = 0
+  let total = queue.length
+  let aborted = false
+  let abortedDisconnected = false
+
+  hooks.onLog?.(
+    `[bms-scan] 开始只读扫描模块 0x${module.toString(16).padStart(2, '0')} 隐藏寄存器（零写入）…`,
+    'info',
+  )
+
+  while (queue.length > 0) {
+    if (hooks.shouldStop?.()) {
+      aborted = true
+      hooks.onLog?.('[bms-scan] 已手动停止隐藏寄存器扫描', 'warn')
+      break
+    }
+
+    const idx = queue.shift()!
+    const hexIdx = idx.toString(16).padStart(2, '0')
+    hooks.onProgress?.(
+      probedCount,
+      total,
+      `0x${module.toString(16).padStart(2, '0')}:0x${hexIdx}`,
+    )
+
+    const res = await prober(module, idx, 2, timeoutMs)
+    probedCount++
+
+    if (res.reason === 'disconnected') {
+      abortedDisconnected = true
+      hooks.onLog?.('[bms-scan] 蓝牙连接已断开，停止扫描', 'warn')
+      break
+    }
+
+    if (res.ok && res.data) {
+      const b0 = res.data[0]! & 0xff
+      const b1 = (res.data[1] ?? 0) & 0xff
+      const u16 = readUintLE(res.data) ?? 0
+      const i16 = readInt16LE(res.data) ?? 0
+      const looksLikeCellMv = u16 >= 1500 && u16 <= 4500
+      const looksLikeTemp = isPlausibleDualTemp(res.data)
+
+      const noteParts: string[] = []
+      if (looksLikeCellMv) noteParts.push(`疑似电芯电压 ${(u16 / 1000).toFixed(3)}V`)
+      if (looksLikeTemp) noteParts.push(`疑似双温 ${b0 - 20}℃/${b1 - 20}℃`)
+      const note = noteParts.join(' · ')
+
+      const hit: BmsScanHit = {
+        index: idx,
+        length: res.data.length,
+        rawHex: toHex(res.data),
+        u16,
+        i16,
+        bytes: [b0, b1],
+        looksLikeCellMv,
+        looksLikeTemp,
+        note,
+        elapsedMs: res.elapsedMs,
+      }
+      hits.push(hit)
+      hooks.onLog?.(
+        `[bms-scan] 命中 0x${module.toString(16).padStart(2, '0')}:0x${hexIdx} hex=${hit.rawHex} u16=${u16}${note ? ` [${note}]` : ''}`,
+        'ok',
+      )
+
+      if (looksLikeCellMv && CELL_BANK_HEADS.has(idx)) {
+        const extra: number[] = []
+        for (let next = idx + 1; next <= idx + 15; next++) {
+          if (!seen.has(next)) {
+            seen.add(next)
+            extra.push(next)
+          }
+        }
+        if (extra.length > 0) {
+          queue.unshift(...extra)
+          total += extra.length
+          hooks.onLog?.(
+            `[bms-scan] 0x${hexIdx} 疑似电芯组首地址，自动展开扫描 ${extra.length} 个相邻索引…`,
+            'info',
+          )
+        }
+      }
+    }
+
+    if (queue.length > 0 && paceMs > 0) {
+      await sleepMs(paceMs)
+    }
+  }
+
+  hooks.onProgress?.(
+    probedCount,
+    probedCount,
+    abortedDisconnected ? '扫描因断连中断' : aborted ? '扫描已停止' : '扫描完成',
+  )
+  hooks.onLog?.(
+    `[bms-scan] 扫描完成：命中 ${hits.length} / 探测 ${probedCount} 项`,
+    hits.length > 0 ? 'ok' : 'info',
+  )
+
+  return {
+    timestamp: new Date().toISOString(),
+    module,
+    meta,
+    probedCount,
+    hits,
+    aborted,
+    abortedDisconnected,
+  }
+}
+
+export function formatBmsScanReportText(report: BmsScanReport): string {
+  const modHex = `0x${report.module.toString(16).padStart(2, '0')}`
+  const lines: string[] = [
+    `=== NinebotDebug-web ${modHex} 隐藏寄存器只读扫描报告 ===`,
+    `时间: ${report.timestamp}`,
+    `应用版本: ${report.meta.appVersion ?? 'unknown'}`,
+    `SN: ${maskSerial(report.meta.serial)}`,
+    `统计: 命中 ${report.hits.length} / 扫描 ${report.probedCount} 项${
+      report.abortedDisconnected ? ' (因断连中断)' : report.aborted ? ' (手动停止)' : ''
+    }`,
+    '',
+  ]
+
+  if (report.hits.length === 0) {
+    lines.push('(本次未发现有应答的隐藏寄存器)')
+    return lines.join('\n')
+  }
+
+  for (const h of report.hits) {
+    const idxHex = `0x${h.index.toString(16).padStart(2, '0')}`
+    const tags: string[] = []
+    if (h.looksLikeCellMv) tags.push(`[疑似电芯电压 ${(h.u16 / 1000).toFixed(3)}V]`)
+    if (h.looksLikeTemp) tags.push(`[疑似双温 ${h.bytes[0] - 20}℃/${h.bytes[1] - 20}℃]`)
+    lines.push(
+      `[${modHex}:${idxHex}] hex=${h.rawHex} u16=${h.u16} i16=${h.i16}${
+        tags.length > 0 ? ` ${tags.join(' ')}` : ''
+      }`,
+    )
+  }
+
+  return lines.join('\n')
+}
+
+export async function readChargingSample(
+  prober: RegisterProber,
+  bmsModule = 0x07,
+  timeoutMs = 900,
+  paceMs = 30,
+): Promise<ChargeSample> {
+  const now = new Date()
+  const sample: ChargeSample = {
+    timestamp: now.toISOString(),
+    timeLabel: now.toTimeString().slice(0, 8),
+    bmsModule,
+    disSoc: null,
+    bmsSoc: null,
+    disVoltV: null,
+    bmsVoltV: null,
+    bmsCurrentA: null,
+    bmsRemMah: null,
+    bmsFullMah: null,
+    disTimeFullMin: null,
+    bmsTempC: null,
+    disconnected: false,
+  }
+
+  const readOne = async (mod: number, idx: number): Promise<Uint8Array | null> => {
+    const res = await prober(mod, idx, 2, timeoutMs)
+    if (res.reason === 'disconnected') {
+      sample.disconnected = true
+      return null
+    }
+    if (paceMs > 0) await sleepMs(paceMs)
+    return res.ok && res.data ? res.data : null
+  }
+
+  const dSoc = await readOne(0x01, 0xb5)
+  if (sample.disconnected) return sample
+  const dSocV = readUintLE(dSoc)
+  if (dSocV !== null && dSocV <= 100) sample.disSoc = dSocV
+
+  const dVolt = await readOne(0x01, 0x33)
+  if (sample.disconnected) return sample
+  const dVoltRaw = readUintLE(dVolt)
+  if (dVoltRaw !== null && dVoltRaw * 0.01 >= 20 && dVoltRaw * 0.01 <= 100) {
+    sample.disVoltV = dVoltRaw * 0.01
+  }
+
+  const dTime = await readOne(0x01, 0x39)
+  if (sample.disconnected) return sample
+  const dTimeRaw = readUintLE(dTime)
+  if (dTimeRaw !== null && dTimeRaw !== 0xffff) {
+    sample.disTimeFullMin = dTimeRaw
+  }
+
+  const bSoc = await readOne(bmsModule, 0x32)
+  if (sample.disconnected) return sample
+  const bSocV = readUintLE(bSoc)
+  if (bSocV !== null && bSocV <= 100) sample.bmsSoc = bSocV
+
+  const bVolt = await readOne(bmsModule, 0x34)
+  if (sample.disconnected) return sample
+  const bVoltRaw = readUintLE(bVolt)
+  if (bVoltRaw !== null && bVoltRaw * 0.01 >= 20 && bVoltRaw * 0.01 <= 100) {
+    sample.bmsVoltV = bVoltRaw * 0.01
+  }
+
+  const bCurr = await readOne(bmsModule, 0x33)
+  if (sample.disconnected) return sample
+  const bCurrRaw = readInt16LE(bCurr)
+  if (bCurrRaw !== null) sample.bmsCurrentA = bCurrRaw * 0.01
+
+  const bRem = await readOne(bmsModule, 0x31)
+  if (sample.disconnected) return sample
+  sample.bmsRemMah = normalizeCapacityMah(readUintLE(bRem))
+
+  const bFull = await readOne(bmsModule, 0x19)
+  if (sample.disconnected) return sample
+  sample.bmsFullMah = normalizeCapacityMah(readUintLE(bFull))
+
+  const bTemp = await readOne(bmsModule, bmsModule === 0x07 ? 0x36 : 0x35)
+  if (sample.disconnected) return sample
+  if (bTemp && isPlausibleDualTemp(bTemp)) {
+    sample.bmsTempC = [(bTemp[0]! & 0xff) - 20, (bTemp[1]! & 0xff) - 20]
+  }
+
+  return sample
+}
+
+export function formatChargeLogText(samples: ChargeSample[], meta: DiagMeta = {}): string {
+  const mod = samples[0]?.bmsModule ?? 0x07
+  const lines: string[] = [
+    '=== NinebotDebug-web 99% 实时充电监测记录 (只读) ===',
+    `导出时间: ${new Date().toISOString()}`,
+    `应用版本: ${meta.appVersion ?? 'unknown'}`,
+    `SN: ${maskSerial(meta.serial)}`,
+    `BMS 模块: 0x${mod.toString(16).padStart(2, '0')} | 采样数: ${samples.length}`,
+    '',
+  ]
+
+  if (samples.length === 0) {
+    lines.push('(暂无采样数据)')
+    return lines.join('\n')
+  }
+
+  for (const s of samples) {
+    const bSocStr = s.bmsSoc !== null ? `${s.bmsSoc}%` : '—'
+    const dSocStr = s.disSoc !== null ? `${s.disSoc}%` : '—'
+    const bVStr = s.bmsVoltV !== null ? `${s.bmsVoltV.toFixed(2)}V` : '—'
+    const dVStr = s.disVoltV !== null ? `${s.disVoltV.toFixed(2)}V` : '—'
+    const cStr = s.bmsCurrentA !== null ? `${s.bmsCurrentA.toFixed(2)}A` : '—'
+    const capStr = `${s.bmsRemMah ?? '—'}/${s.bmsFullMah ?? '—'}mAh`
+    const fullStr = s.disTimeFullMin !== null ? `${s.disTimeFullMin}min` : '未充电/—'
+    const tStr = s.bmsTempC ? `${s.bmsTempC[0]}/${s.bmsTempC[1]}℃` : '—'
+    lines.push(
+      `${s.timeLabel} | SOC ${bSocStr}/${dSocStr} | 总压 ${bVStr}/${dVStr} | 电流 ${cStr} | 容量 ${capStr} | 预计充满 ${fullStr} | 温度 ${tStr}${
+        s.disconnected ? ' [断连]' : ''
+      }`,
+    )
+  }
+
+  return lines.join('\n')
+}
+

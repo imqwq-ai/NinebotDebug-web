@@ -10,11 +10,17 @@ import {
   decodeCellsBlock,
   decodeManufactureDate,
   decodeRegisterPreview,
+  formatBmsScanReportText,
+  formatChargeLogText,
   formatDiagReportText,
+  isPlausibleDualTemp,
+  isPlausibleSoh07,
   normalizeCapacityMah,
+  readChargingSample,
   readInt16LE,
   readUintLE,
   runBatteryDiag,
+  scanBmsRegisters,
 } from '../src/services/battery-diag'
 import { NinebotBleClient } from '../src/protocol/vendor/client'
 import { detectModel } from '../src/data/sn-models'
@@ -528,3 +534,202 @@ describe('NinebotBleClient A35+ 扩展边界', () => {
     }
   })
 })
+
+describe('v0.9.9 A35+ 实机兼容、隐藏扫描与 99% 充电监测', () => {
+  it('真实 A35+ 92% 口径：0x35/0x36/0x3B 解码、反推 1200Wh、双重 FCC 告警与 0x09:0x28 脱敏', async () => {
+    const synthEcuPn = 'ECUPN000000001'
+    const rawEcuHex = Array.from(synthEcuPn, (c) => c.charCodeAt(0).toString(16).padStart(2, '0')).join('')
+    const synthBmsSn = 'VLAU0000000001'
+
+    expect(isPlausibleDualTemp(new Uint8Array([0x27, 0x28]))).toBe(true)
+    expect(isPlausibleDualTemp(new Uint8Array([0x5f, 0x00]))).toBe(false)
+    expect(isPlausibleSoh07(new Uint8Array([0x5f, 0x00]))).toBe(true)
+
+    const { prober } = makeProber({
+      '01:b5': u16(92),
+      '01:33': u16(4990),
+      '01:1e': u16(1104),
+      '07:32': u16(92),
+      '07:34': u16(4990),
+      '07:18': u16(25000),
+      '07:19': u16(16250),
+      '07:31': u16(14875),
+      '07:35': new Uint8Array([0x5f, 0x00]),
+      '07:36': new Uint8Array([0x27, 0x28]),
+      '07:3b': u16(14875),
+      '07:1b': u16(134),
+      '07:10': ascii(synthBmsSn),
+      '09:28': ascii(synthEcuPn),
+    })
+
+    const report = await runBatteryDiag(
+      prober,
+      { serial: 'NADB0000000001', modelName: 'A35+', authBoard: 0x04, appVersion: '0.9.9' },
+      { paceMs: 0 },
+    )
+
+    expect(report.summary.bmsSoh).toBe(95)
+    expect(report.summary.bmsTempC).toEqual([19, 20])
+    expect(report.summary.bmsBalanceMask).toBeNull()
+    expect(report.summary.disInferredFullWh).toBe(1200)
+    expect(
+      report.findings.some(
+        (f) => f.level === 'warn' && f.title === '仪表标称能量与 BMS 满充容量口径不一致',
+      ),
+    ).toBe(true)
+    expect(
+      report.findings.some((f) => f.level === 'warn' && f.title === 'BMS 满充学习容量 (FCC) 明显偏低'),
+    ).toBe(true)
+
+    const text = formatDiagReportText(report)
+    expect(text).toContain('(反推满电 1200Wh)')
+    expect(text).toContain('[0x09:0x28] OK')
+    expect(text).toContain('hex=[masked]')
+    expect(text).toContain('ECUP****00001')
+    expect(text).not.toContain(synthEcuPn)
+    expect(text).not.toContain(rawEcuHex)
+    expect(text).not.toContain(synthBmsSn)
+  })
+
+  it('0x07 偶发超时自动重试一次且不重复生成 DiagEntry', async () => {
+    const counts = new Map<string, number>()
+    const prober = async (m: number, i: number, l: number): Promise<ProbeReadResult> => {
+      const k = keyOf(m, i)
+      const kl = keyOf(m, i, l)
+      const n = (counts.get(kl) ?? 0) + 1
+      counts.set(kl, n)
+      if (k === '01:b5') return { ok: true, data: u16(92), elapsedMs: 10 }
+      if (k === '07:32') return { ok: true, data: u16(92), elapsedMs: 12 }
+      if (k === '07:34') return { ok: true, data: u16(4990), elapsedMs: 12 }
+      if (k === '07:1a') {
+        return n === 1
+          ? { ok: false, data: null, reason: 'timeout', error: 'TIMEOUT', elapsedMs: 20 }
+          : { ok: true, data: u16(4800), elapsedMs: 15 }
+      }
+      if (k === '07:33') {
+        return n === 1
+          ? { ok: false, data: null, reason: 'timeout', error: 'TIMEOUT', elapsedMs: 20 }
+          : { ok: true, data: u16(-250 & 0xffff), elapsedMs: 15 }
+      }
+      return { ok: false, data: null, reason: 'timeout', error: 'TIMEOUT', elapsedMs: 10 }
+    }
+
+    const report = await runBatteryDiag(prober, {}, { paceMs: 0, bmsRetries: 1 })
+    expect(report.summary.bmsDesignVoltageV).toBeCloseTo(48.0, 2)
+    expect(report.summary.bmsCurrentA).toBeCloseTo(-2.5, 2)
+    expect(report.entries.filter((e) => e.module === 0x07 && e.index === 0x1a)).toHaveLength(1)
+    expect(report.entries.filter((e) => e.module === 0x07 && e.index === 0x33)).toHaveLength(1)
+  })
+
+  it('0x40 超时后自动探测备选电芯基址 0x60 并读取 15 串', async () => {
+    const c13 = Array.from({ length: 13 }, () => 3330)
+    const { callsWithLen, prober } = makeProber({
+      '01:b5': u16(100),
+      '01:33': u16(4995),
+      '07:32': u16(100),
+      '07:34': u16(4995),
+      '07:19': u16(25000),
+      '07:60:2': u16(3330),
+      '07:60:26': cellsBytes(c13),
+      '07:6d:2': u16(3330),
+      '07:6e:2': u16(3330),
+    })
+
+    const report = await runBatteryDiag(prober, {}, { paceMs: 0 })
+    expect(callsWithLen).toContain('07:40:2')
+    expect(callsWithLen).toContain('07:60:2')
+    expect(callsWithLen).toContain('07:60:26')
+    expect(report.summary.bmsCellsMv).toHaveLength(15)
+    expect(report.summary.cellDeltaMv).toBe(0)
+  })
+
+  it('scanBmsRegisters 跳过 0x10、命中电芯首地址后自动展开 16 串并支持手动停止', async () => {
+    const map: Record<string, Uint8Array | 'timeout'> = {
+      '07:3c': new Uint8Array([42, 44]), // 22℃ / 24℃
+      '07:60': u16(3820),
+    }
+    for (let i = 1; i <= 12; i++) {
+      map[keyOf(0x07, 0x60 + i)] = u16(3820 + i)
+    }
+
+    const { calls, prober } = makeProber(map)
+    const report = await scanBmsRegisters(
+      prober,
+      0x07,
+      { serial: 'NADB0000000001', appVersion: '0.9.9' },
+      { paceMs: 0 },
+    )
+
+    expect(calls).not.toContain('07:10')
+    expect(calls).toContain('07:61')
+    expect(calls).toContain('07:6f')
+    expect(report.aborted).toBe(false)
+    expect(report.hits.some((h) => h.index === 0x60 && h.looksLikeCellMv)).toBe(true)
+    expect(report.hits.some((h) => h.index === 0x6c && h.looksLikeCellMv)).toBe(true)
+    expect(report.hits.some((h) => h.index === 0x3c && h.looksLikeTemp)).toBe(true)
+
+    const text = formatBmsScanReportText(report)
+    expect(text).toContain('[疑似电芯电压 3.820V]')
+    expect(text).toContain('[疑似双温 22℃/24℃]')
+    expect(text).toContain('NADB****00001')
+    expect(text).not.toContain('NADB0000000001')
+
+    let seenCalls = 0
+    const stopped = await scanBmsRegisters(
+      async (m, i, l) => {
+        seenCalls++
+        return prober(m, i, l)
+      },
+      0x07,
+      {},
+      { paceMs: 0, shouldStop: () => seenCalls >= 3 },
+    )
+    expect(stopped.aborted).toBe(true)
+    expect(stopped.probedCount).toBe(3)
+  })
+
+  it('readChargingSample 与 formatChargeLogText 正确解析充电电流/剩余满充时间与断连停止', async () => {
+    const { prober } = makeProber({
+      '01:b5': u16(99),
+      '01:33': u16(5410),
+      '01:39': u16(45),
+      '07:32': u16(99),
+      '07:34': u16(5412),
+      '07:33': u16(320),
+      '07:31': u16(16100),
+      '07:19': u16(16250),
+      '07:36': new Uint8Array([41, 42]),
+    })
+
+    const sample = await readChargingSample(prober, 0x07, 500, 0)
+    expect(sample.disconnected).toBe(false)
+    expect(sample.disSoc).toBe(99)
+    expect(sample.bmsSoc).toBe(99)
+    expect(sample.disVoltV).toBeCloseTo(54.1, 2)
+    expect(sample.bmsVoltV).toBeCloseTo(54.12, 2)
+    expect(sample.bmsCurrentA).toBeCloseTo(3.2, 2)
+    expect(sample.disTimeFullMin).toBe(45)
+    expect(sample.bmsRemMah).toBe(16100)
+    expect(sample.bmsFullMah).toBe(16250)
+    expect(sample.bmsTempC).toEqual([21, 22])
+
+    const logText = formatChargeLogText([sample], { serial: 'NADB0000000001', appVersion: '0.9.9' })
+    expect(logText).toContain('3.20A')
+    expect(logText).toContain('45min')
+    expect(logText).toContain('21/22℃')
+    expect(logText).toContain('NADB****00001')
+    expect(logText).not.toContain('NADB0000000001')
+
+    const { calls: discCalls, prober: discProber } = makeProber({
+      '01:b5': u16(99),
+      '01:33': u16(5410),
+      '01:39': u16(45),
+      '07:32': 'disconnected',
+      '07:34': u16(5412),
+    })
+    const discSample = await readChargingSample(discProber, 0x07, 500, 0)
+    expect(discSample.disconnected).toBe(true)
+    expect(discCalls).not.toContain('07:34')
+  })
+})
+
