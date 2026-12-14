@@ -35,6 +35,7 @@ import { loadFirmware } from '../services/firmware'
 import { loadBackups, loadSecrets, saveBackup } from '../services/storage'
 import { runSelfTest, type TestResult } from '../services/selftest'
 import {
+  BMS_HIDDEN_SCAN_INDICES,
   decodeRegisterPreview,
   formatBmsScanReportText,
   formatChargeLogText,
@@ -48,7 +49,7 @@ import {
 } from '../services/battery-diag'
 import RiskDialog from '../components/RiskDialog.vue'
 
-const VERSION = '0.9.9'
+const VERSION = '0.9.10'
 const RISK_PHRASE = '我已阅读以上内容并同意继续使用'
 
 const { state, client, pair, disconnect, pushLog, clearLogs } = useClient()
@@ -649,7 +650,7 @@ async function startBmsHiddenScan(): Promise<void> {
   bmsScanBusy.value = true
   bmsScanStopFlag.value = false
   bmsScanDone.value = 0
-  bmsScanTotal.value = 48
+  bmsScanTotal.value = BMS_HIDDEN_SCAN_INDICES.length
   bmsScanCurrent.value = '准备扫描 0x07 隐藏寄存器…'
   const mod = diagSummary.value?.bmsModule ?? 0x07
   try {
@@ -1284,6 +1285,16 @@ onBeforeUnmount(() => {
           <div class="v">
             {{ diagSummary.disLeftKm !== null ? `${diagSummary.disLeftKm.toFixed(1)} km` : '—' }} /
             {{ diagSummary.bfgPresent ? '存在 (0x10)' : '未检测到' }}
+          </div>
+        </div>
+
+        <div v-if="diagSummary.bmsCellsMv.length > 0" class="diag-finding info" style="margin-top: 10px">
+          <div class="diag-finding-title">
+            电芯逐串电压（{{ diagSummary.bmsCellsMv.length }} 串 · 最低 {{ diagSummary.cellMinMv }} mV / 最高
+            {{ diagSummary.cellMaxMv }} mV · 压差 {{ diagSummary.cellDeltaMv }} mV）
+          </div>
+          <div class="diag-finding-detail mono" style="word-break: break-word">
+            {{ diagSummary.bmsCellsMv.map((mv, i) => `#${i + 1}:${(mv / 1000).toFixed(3)}V`).join('  ') }}
           </div>
         </div>
 

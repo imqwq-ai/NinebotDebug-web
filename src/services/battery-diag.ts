@@ -1014,6 +1014,7 @@ export async function runBatteryDiag(
           label: isDefault40
             ? `电芯 #${cellNum} 电压`
             : `扩展电芯 #${cellNum} 电压 (0x${idx.toString(16).toUpperCase()})`,
+          retryOnTimeout: module === 0x07 && offset <= 14,
           decode: formatCellMv,
         })
         if (abortedDisconnected) return
@@ -1038,6 +1039,7 @@ export async function runBatteryDiag(
           label: isDefault40
             ? `电芯 #${cellNum} 电压`
             : `扩展电芯 #${cellNum} 电压 (0x${idx.toString(16).toUpperCase()})`,
+          retryOnTimeout: module === 0x07 && offset <= 14,
           decode: formatCellMv,
         })
         if (abortedDisconnected) return
@@ -1074,8 +1076,8 @@ export async function runBatteryDiag(
       return
     }
 
-    // 0x40 无应答时尝试常见扩展电芯基址 [0x60, 0x80, 0xA0]
-    for (const base of [0x60, 0x80, 0xa0]) {
+    // 0x40 无应答时尝试常见电芯基址 [0x41, 0x60, 0x80, 0xA0]（A35+ FW 0x0916 起址为 0x41）
+    for (const base of [0x41, 0x60, 0x80, 0xa0]) {
       const baseHex = base.toString(16).padStart(2, '0')
       total++
       const headEntry = await probeOne({
@@ -1085,6 +1087,7 @@ export async function runBatteryDiag(
         index: base,
         length: 2,
         label: `扩展电芯 #1 (0x${baseHex.toUpperCase()})`,
+        retryOnTimeout: module === 0x07 && base === 0x41,
         decode: formatCellMv,
       })
       if (abortedDisconnected) return
@@ -1276,25 +1279,33 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
   const bmsMfgEntry = bmsModule ? findOk(bmsModule, 0x20) : undefined
   const bmsManufactureDate = bmsMfgEntry ? decodeManufactureDate(bmsMfgEntry.rawBytes) : null
 
-  // 提取电芯单体电压（兼容 0x40 / 0x60 / 0x80 / 0xA0 基址，优先块读 + 尾部补齐，不重复计入首串）
+  // 提取电芯单体电压（两阶段：优先块读 >2B + 尾部补齐，再逐串 2B，兼容 0x40 / 0x41 / 0x60 / 0x80 / 0xA0）
+  const cellBases = [0x40, 0x41, 0x60, 0x80, 0xa0] as const
   let bmsCellsMv: number[] = []
   if (bmsModule !== null) {
-    for (const base of [0x40, 0x60, 0x80, 0xa0]) {
+    // 阶段 1：优先匹配 >2B 整块电芯应答，避免 0x40 循环误吞 0x41 整块读取
+    for (const base of cellBases) {
       const blkEntry = findOk(bmsModule, base, (e) => (e.rawBytes?.length ?? 0) > 2)
-      if (blkEntry?.rawBytes) {
-        const cells = decodeCellsBlock(blkEntry.rawBytes)
-        if (cells.length > 0) {
-          bmsCellsMv = cells
-          for (let idx = base + 13; idx <= base + 15; idx++) {
-            const tail = findOk(bmsModule, idx)
-            const mv = readUintLE(tail?.rawBytes)
-            if (mv !== null && mv >= 1500 && mv <= 4500) {
-              bmsCellsMv.push(mv)
-            }
+      if (!blkEntry?.rawBytes) continue
+      const cells = decodeCellsBlock(blkEntry.rawBytes)
+      if (cells.length > 0) {
+        bmsCellsMv = cells
+        for (let idx = base + 13; idx <= base + 15; idx++) {
+          const tail = findOk(bmsModule, idx)
+          const mv = readUintLE(tail?.rawBytes)
+          if (mv !== null && mv >= 1500 && mv <= 4500) {
+            bmsCellsMv.push(mv)
           }
-          break
         }
-      } else {
+        break
+      }
+    }
+
+    // 阶段 2：无块读命中时按基址逐串 2B 回退（要求基址自身存在，防止 0x40 抢占 0x41）
+    if (bmsCellsMv.length === 0) {
+      for (const base of cellBases) {
+        const baseHead = findOk(bmsModule, base, (e) => (e.rawBytes?.length ?? 0) <= 2)
+        if (!baseHead) continue
         const cells: number[] = []
         for (let idx = base; idx <= base + 15; idx++) {
           const cell = findOk(bmsModule, idx, (e) => (e.rawBytes?.length ?? 0) <= 2)
@@ -1702,7 +1713,7 @@ export function formatDiagReportText(report: BatteryDiagReport): string {
       `电芯单体 (${summary.bmsCellsMv.length} 串): 最低=${summary.cellMinMv}mV | 最高=${summary.cellMaxMv}mV | 压差=${summary.cellDeltaMv}mV | 逐串=[${summary.bmsCellsMv.join(', ')}]`,
     )
   } else {
-    lines.push('电芯单体: 未读出 (超时或固件未透传 0x40/0x60/0x80/0xA0)')
+    lines.push('电芯单体: 未读出 (超时或固件未透传 0x40/0x41/0x60/0x80/0xA0)')
   }
   lines.push(
     `续航/能量: 仪表剩余=${summary.disLeftKm !== null ? `${summary.disLeftKm.toFixed(1)}km` : '—'} | 预估raw=${summary.disEstRaw ?? '—'} | 剩余能量0x1E=${summary.disEnergyWh !== null ? `${summary.disEnergyWh}Wh` : '—'}${summary.disInferredFullWh !== null ? ` (反推满电 ${summary.disInferredFullWh}Wh)` : ''}`,
@@ -1731,12 +1742,12 @@ export function formatDiagReportText(report: BatteryDiagReport): string {
 /* ------------------------------------------------------------------ */
 
 export const BMS_HIDDEN_SCAN_INDICES: readonly number[] = [
-  0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x1a, 0x1c, 0x1d, 0x1e, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
-  0x27, 0x28, 0x29, 0x2a, 0x33, 0x39, 0x3a, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x50, 0x51,
-  0x58, 0x59, 0x60, 0x61, 0x70, 0x71, 0x80, 0x81, 0x8a, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0,
+  0x1a, 0x1c, 0x1d, 0x1e, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x33, 0x39,
+  0x3a, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x50, 0x51, 0x58, 0x59, 0x60, 0x61, 0x70, 0x71,
+  0x80, 0x81, 0x8a, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0,
 ]
 
-const CELL_BANK_HEADS = new Set<number>([0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0])
+const CELL_BANK_HEADS = new Set<number>([0x40, 0x41, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0])
 
 export async function scanBmsRegisters(
   prober: RegisterProber,

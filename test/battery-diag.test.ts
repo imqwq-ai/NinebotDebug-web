@@ -3,6 +3,7 @@ import {
   BFG_HEAD_PROBES,
   BMS07_EXT_PROBES,
   BMS07_PROBES,
+  BMS_HIDDEN_SCAN_INDICES,
   DIS_PROBES,
   MCU20_FALLBACK_PROBE,
   analyzeBatteryDiag,
@@ -661,6 +662,10 @@ describe('v0.9.9 A35+ 实机兼容、隐藏扫描与 99% 充电监测', () => {
     )
 
     expect(calls).not.toContain('07:10')
+    for (let idx = 0x10; idx <= 0x16; idx++) {
+      expect(BMS_HIDDEN_SCAN_INDICES).not.toContain(idx)
+      expect(calls).not.toContain(`07:${idx.toString(16).padStart(2, '0')}`)
+    }
     expect(calls).toContain('07:61')
     expect(calls).toContain('07:6f')
     expect(report.aborted).toBe(false)
@@ -732,4 +737,83 @@ describe('v0.9.9 A35+ 实机兼容、隐藏扫描与 99% 充电监测', () => {
     expect(discCalls).not.toContain('07:34')
   })
 })
+
+describe('v0.9.10 A35+ FW 0x0916 0x41..0x4F 15串铁锂读取与 SN 切片隔离', () => {
+  it('0x40 超时后从 0x41..0x4F 读出 15 串磷酸铁锂（覆盖块读与 2B 逐串回退，检出单串离群压差）', async () => {
+    const first13 = [...Array.from({ length: 12 }, () => 3329), 3180]
+    const { callsWithLen, prober } = makeProber({
+      '01:b5': u16(100),
+      '01:33': u16(4979),
+      '07:32': u16(100),
+      '07:34': u16(4979),
+      '07:19': u16(16250),
+      '07:41:2': u16(3329),
+      '07:41:26': cellsBytes(first13),
+      '07:4e:2': u16(3329),
+      '07:4f:2': u16(3329),
+    })
+
+    const blkReport = await runBatteryDiag(
+      prober,
+      { serial: 'NADB0000000001', modelName: 'A35+', appVersion: '0.9.10' },
+      { paceMs: 0 },
+    )
+    expect(callsWithLen).toContain('07:40:2')
+    expect(callsWithLen).toContain('07:41:2')
+    expect(callsWithLen).toContain('07:41:26')
+    expect(blkReport.summary.bmsCellsMv).toHaveLength(15)
+    expect(blkReport.summary.cellMinMv).toBe(3180)
+    expect(blkReport.summary.cellMaxMv).toBe(3329)
+    expect(blkReport.summary.cellDeltaMv).toBe(149)
+    expect(
+      blkReport.findings.some((f) => f.level === 'ok' && f.title === '15 串磷酸铁锂满电静置电压正常'),
+    ).toBe(true)
+    expect(
+      blkReport.findings.some((f) => f.level === 'warn' && f.title.includes('电芯单体压差偏大 (149 mV)')),
+    ).toBe(true)
+
+    const seqCells = [...Array.from({ length: 13 }, (_, i) => 3325 + (i % 3)), 3180, 3329]
+    const seqMap: Record<string, Uint8Array | 'timeout'> = {
+      '01:b5': u16(100),
+      '01:33': u16(4980),
+      '07:32': u16(100),
+      '07:34': u16(4980),
+      '07:41:2': u16(seqCells[0]!),
+      '07:41:26': 'timeout',
+    }
+    for (let i = 1; i < 15; i++) {
+      seqMap[keyOf(0x07, 0x41 + i, 2)] = u16(seqCells[i]!)
+    }
+    const { callsWithLen: seqCalls, prober: seqProber } = makeProber(seqMap)
+    const seqReport = await runBatteryDiag(seqProber, { appVersion: '0.9.10' }, { paceMs: 0 })
+    expect(seqCalls).toContain('07:41:26')
+    expect(seqCalls).toContain('07:4f:2')
+    expect(seqReport.summary.bmsCellsMv).toEqual(seqCells)
+    expect(seqReport.summary.cellMinMv).toBe(3180)
+  })
+
+  it('scanBmsRegisters 跳过 0x10..0x16 SN 切片并在 0x41 命中电芯电压时自动展开 0x42..0x50', async () => {
+    const map: Record<string, Uint8Array | 'timeout'> = {}
+    for (let idx = 0x41; idx <= 0x4f; idx++) {
+      map[keyOf(0x07, idx)] = u16(3329)
+    }
+    const { calls, prober } = makeProber(map)
+    const report = await scanBmsRegisters(
+      prober,
+      0x07,
+      { serial: 'NADB0000000001', appVersion: '0.9.10' },
+      { paceMs: 0 },
+    )
+
+    for (let idx = 0x10; idx <= 0x16; idx++) {
+      expect(calls).not.toContain(`07:${idx.toString(16).padStart(2, '0')}`)
+    }
+    for (let idx = 0x43; idx <= 0x4f; idx++) {
+      expect(calls).toContain(`07:${idx.toString(16).padStart(2, '0')}`)
+    }
+    expect(calls).toContain('07:50')
+    expect(report.hits.filter((h) => h.looksLikeCellMv)).toHaveLength(15)
+  })
+})
+
 
