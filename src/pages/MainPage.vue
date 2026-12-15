@@ -49,10 +49,21 @@ import {
 } from '../services/battery-diag'
 import RiskDialog from '../components/RiskDialog.vue'
 
-const VERSION = '0.9.10'
+const VERSION = '0.9.11'
 const RISK_PHRASE = '我已阅读以上内容并同意继续使用'
 
-const { state, client, pair, disconnect, pushLog, clearLogs } = useClient()
+const {
+  state,
+  client,
+  pair,
+  disconnect,
+  pushLog,
+  clearLogs,
+  forgetSecret,
+  forgetAllSecrets,
+  hasSavedSecret,
+  savedSecretCount,
+} = useClient()
 const { toasts, pushToast } = useToast()
 const { mode: themeMode, resolved: themeResolved, setMode, toggle: toggleTheme } = useTheme()
 usePwa() // 仅用于注册 Service Worker
@@ -197,12 +208,40 @@ async function doPicker(): Promise<void> {
     }
     pushLog(filterMsg[scanFilterMode.value])
     await client.pickDevice(options)
+    if (client.device) rememberDevice(client.device)
     await afterConnect()
   } catch (error) {
     pushToast(`连接失败：${(error as Error).message}`, 'error', 5000)
   } finally {
     busy.value = false
   }
+}
+
+async function waitForDeviceAdvertisement(device: BluetoothDevice, timeoutMs = 2500): Promise<void> {
+  const dev = device as BluetoothDevice & {
+    watchAdvertisements?: (opts?: { signal?: AbortSignal }) => Promise<void>
+  }
+  if (device.gatt?.connected || typeof dev.watchAdvertisements !== 'function') return
+  const ac = typeof AbortController !== 'undefined' ? new AbortController() : null
+  let timer: ReturnType<typeof setTimeout> | null = null
+  await new Promise<void>((resolve) => {
+    let settled = false
+    const done = () => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      dev.removeEventListener('advertisementreceived', done)
+      try {
+        ac?.abort()
+      } catch {
+        /* ignore */
+      }
+      resolve()
+    }
+    dev.addEventListener('advertisementreceived', done, { once: true })
+    timer = setTimeout(done, timeoutMs)
+    dev.watchAdvertisements?.(ac ? { signal: ac.signal } : undefined).catch(done)
+  })
 }
 
 /** 直连上次设备：需要浏览器支持 getDevices()（Chrome 支持） */
@@ -218,7 +257,9 @@ async function reconnectLast(): Promise<void> {
       return
     }
     pushLog(`直连 ${target.name || target.id}…`)
+    await waitForDeviceAdvertisement(target, 2500)
     await client.connectDevice(target, target.name || lastDeviceName.value)
+    rememberDevice(target)
     await afterConnect()
   } catch (error) {
     pushToast(`直连失败：${(error as Error).message}`, 'error', 5000)
@@ -253,8 +294,9 @@ function rememberDevice(device: BluetoothDevice): void {
 async function afterConnect(): Promise<void> {
   const identity = state.identity
   if (!identity) return
-  lastDeviceName.value = identity.serial
-  localStorage.setItem('nb.lastDeviceName', identity.serial)
+  const advName = client.device?.name?.trim() || identity.serial
+  lastDeviceName.value = advName
+  localStorage.setItem('nb.lastDeviceName', advName)
   const match = detectModel(identity.serial)
   if (match) {
     pushLog(`识别车型：${match.displayName}（SN 前缀 ${match.prefix}）`, 'ok')
@@ -267,10 +309,21 @@ async function afterConnect(): Promise<void> {
   if (identity.savedKey && secretHex) {
     pushLog('使用本机保存的密钥登录…')
     try {
-      await client.login(fromHex(secretHex))
+      await client.login(fromHex(secretHex), { disconnectOnFail: false, timeoutMs: 5000 })
       pushToast('已认证', 'ok')
     } catch (error) {
-      pushLog(`登录失败：${(error as Error).message}`, 'warn')
+      forgetSecret(identity.serial)
+      pushLog(
+        `自动登录失败：${(error as Error).message}；已自动清除本机旧密钥，请点「临时配对认证」重新配对`,
+        'warn',
+      )
+      pushToast(
+        state.connected
+          ? '本机旧密钥已失效并自动清除，请点「临时配对认证」'
+          : '旧密钥登录失败且车辆已断开，已清除旧密钥，请重新连接后配对',
+        'warn',
+        6000,
+      )
     }
   } else {
     pushToast('已连接，请点「临时配对」在车上按确认键', 'info', 4000)
@@ -303,13 +356,21 @@ async function doLogin(): Promise<void> {
   if (!hex) return pushToast('本机没有这台车的密钥，请先配对', 'warn', 4000)
   busy.value = true
   try {
-    await client.login(fromHex(hex))
+    await client.login(fromHex(hex), { disconnectOnFail: false, timeoutMs: 6000 })
     pushToast('认证成功', 'ok')
   } catch (error) {
+    if (serial) forgetSecret(serial)
+    pushLog(`认证失败：${(error as Error).message}；已清除本机旧密钥，请点「临时配对认证」`, 'warn')
     pushToast(`认证失败：${(error as Error).message}`, 'error', 5000)
   } finally {
     busy.value = false
   }
+}
+
+function doClearSecrets(): void {
+  forgetAllSecrets()
+  pushLog('已清除本机保存的所有车辆配对密钥', 'warn')
+  pushToast('已清除本机密钥，下次连接请点「临时配对认证」', 'info', 4000)
 }
 
 /** 连接卡里的动态提示：按当前所处阶段告诉用户下一步做什么 */
@@ -326,10 +387,7 @@ const connectHint = computed(() => {
   return '首次连接：点「临时配对认证」→ 仪表闪灯或响提示 → 60 秒内按车上确认键。'
 })
 
-const hasSavedKey = computed(() => {
-  const serial = state.identity?.serial
-  return !!(serial && loadSecrets()[serial])
-})
+const hasSavedKey = computed(() => hasSavedSecret(state.identity?.serial))
 
 /* ------------------------------------------------------------ 固件 */
 const firmware = Object.entries(ASSETS).map(([key, asset]) => ({
@@ -1039,12 +1097,18 @@ onBeforeUnmount(() => {
         </button>
         <button
           class="btn"
+          :class="{ primary: state.connected && !state.authenticated && !hasSavedKey }"
           :disabled="!state.connected || state.authenticated || busy"
           @click="doPair"
         >
           临时配对认证
         </button>
-        <button class="btn primary" :disabled="!state.connected || busy" @click="doLogin">
+        <button
+          class="btn"
+          :class="{ primary: state.connected && !state.authenticated && hasSavedKey }"
+          :disabled="!state.connected || state.authenticated || !hasSavedKey || busy"
+          @click="doLogin"
+        >
           用已保存密钥认证
         </button>
         <button class="btn" :disabled="!state.connected" @click="doDisconnect">断开连接</button>
@@ -1055,6 +1119,9 @@ onBeforeUnmount(() => {
       <div class="foot-links">
         <button class="link-btn" @click="pairGuideOpen = true">配对步骤说明</button>
         <button class="link-btn" @click="reconnectLast">直连上次设备</button>
+        <button v-if="savedSecretCount > 0" class="link-btn" @click="doClearSecrets">
+          清除本机密钥 ({{ savedSecretCount }})
+        </button>
       </div>
 
       <details class="subfold">

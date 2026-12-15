@@ -5,11 +5,11 @@
  * 这里只做「映射到 Vue 响应式状态」和少量便捷方法。
  */
 
-import { computed, reactive, readonly } from 'vue'
+import { computed, reactive, readonly, ref } from 'vue'
 import { NinebotBleClient } from '../protocol/vendor/client'
 import { fromHex } from '../core/bytes'
 import type { AuthBoardMode, GattSummary, ProbeReadResult, VehicleIdentity } from '../protocol/types'
-import { loadSecrets, saveSecret } from '../services/storage'
+import { clearSecrets, deleteSecret, loadSecrets, saveSecret } from '../services/storage'
 
 export type { VehicleIdentity }
 
@@ -36,6 +36,28 @@ const state = reactive<ClientState>({
   deviceName: localStorage.getItem('nb.deviceName') ?? '',
   identity: null,
   logs: [],
+})
+
+const secretsVersion = ref(0)
+
+export function forgetSecret(serial: string): void {
+  deleteSecret(serial)
+  secretsVersion.value++
+}
+
+export function forgetAllSecrets(): void {
+  clearSecrets()
+  secretsVersion.value++
+}
+
+export function hasSavedSecret(serial?: string | null): boolean {
+  void secretsVersion.value
+  return !!(serial && loadSecrets()[serial])
+}
+
+const savedSecretCount = computed(() => {
+  void secretsVersion.value
+  return Object.keys(loadSecrets()).length
 })
 
 let seq = 0
@@ -95,8 +117,10 @@ export const client = Object.assign(raw as unknown as Record<string, unknown>, {
   },
 }) as unknown as Omit<
   NinebotBleClient,
-  'probeRegister' | 'setAuthBoardMode' | 'getAuthBoardMode' | 'getGattSummary'
+  'device' | 'login' | 'probeRegister' | 'setAuthBoardMode' | 'getAuthBoardMode' | 'getGattSummary'
 > & {
+  device: BluetoothDevice | null
+  login(key16: Uint8Array, options?: { disconnectOnFail?: boolean; timeoutMs?: number }): Promise<void>
   connectDevice(device: BluetoothDevice, nameOverride?: string): Promise<VehicleIdentity>
   pickDevice(requestOptions?: unknown): Promise<VehicleIdentity>
   loginWithSecretHex(hexText: string): Promise<void>
@@ -116,7 +140,12 @@ export async function connect(): Promise<void> {
     const secretHex = loadSecrets()[identity.serial]
     if (identity.savedKey && secretHex) {
       pushLog('尝试用本机保存的 secret 免按键登录…')
-      await raw.login(fromHex(secretHex))
+      try {
+        await raw.login(fromHex(secretHex), { disconnectOnFail: false })
+      } catch (error) {
+        forgetSecret(identity.serial)
+        pushLog(`自动登录失败：${(error as Error).message}；已清除本机旧密钥，请重新配对`, 'warn')
+      }
     }
   } finally {
     state.busy = false
@@ -130,6 +159,7 @@ export async function pair(): Promise<void> {
     const secret = (await raw.pair()) as Uint8Array
     const serial = state.identity?.serial ?? 'unknown'
     saveSecret(serial, Array.from(secret, (b) => b.toString(16).padStart(2, '0')).join(''))
+    secretsVersion.value++
     pushLog(`配对成功，secret 已保存（SN ${serial}）`, 'ok')
   } finally {
     state.busy = false
@@ -141,7 +171,7 @@ export async function login(): Promise<void> {
   const serial = state.identity?.serial
   const hexText = serial ? loadSecrets()[serial] : undefined
   if (!hexText) throw new Error('本机没有这台车的密钥，请先临时配对')
-  await raw.login(fromHex(hexText))
+  await raw.login(fromHex(hexText), { disconnectOnFail: false })
 }
 
 export function disconnect(): void {
@@ -164,6 +194,10 @@ export function useClient() {
     disconnect,
     clearLogs,
     pushLog,
+    forgetSecret,
+    forgetAllSecrets,
+    hasSavedSecret,
+    savedSecretCount,
     canOperate: computed(() => state.connected && state.authenticated),
     setDeviceName(name: string) {
       state.deviceName = name

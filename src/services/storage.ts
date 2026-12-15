@@ -40,6 +40,14 @@ export type SecretMap = Record<string, string>
 export const loadSecrets = (): SecretMap => loadJson<SecretMap>('secrets', {})
 export const saveSecret = (serial: string, hex: string): void =>
   saveJson('secrets', { ...loadSecrets(), [serial]: hex })
+export const deleteSecret = (serial: string): void => {
+  const all = loadSecrets()
+  if (serial in all) {
+    delete all[serial]
+    saveJson('secrets', all)
+  }
+}
+export const clearSecrets = (): void => saveJson('secrets', {})
 
 /** BGF profile 原值备份（key = SN） */
 export type ProfileBackup = Record<string, number>

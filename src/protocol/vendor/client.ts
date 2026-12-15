@@ -39,6 +39,21 @@ class NinebotBleClient {
     this.authBoard = 0x04;
     this.authBoardMode = "auto";
     this.gattSummary = null;
+    this._freshIdentity = false;
+    this._boundDevice = null;
+    this._boundRx = null;
+    this._onGattDisconnected = () => {
+      if (this.disconnecting) return;
+      this.handleUnexpectedDisconnect("车辆蓝牙已断开");
+    };
+    this._onCharacteristicValueChanged = (event) => {
+      const value = event.target?.value;
+      if (!value) return;
+      const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      this.notificationQueue = this.notificationQueue
+        .then(() => this.handleNotification(bytes))
+        .catch((error) => this.fail(`处理车辆通知失败：${error.message}`));
+    };
   }
 
   setAuthBoardMode(mode) {
@@ -65,13 +80,45 @@ class NinebotBleClient {
     this.listener.onStatus?.(message);
   }
 
+  detachGattListeners(stopNotify = false) {
+    if (this._boundRx) {
+      try {
+        this._boundRx.removeEventListener("characteristicvaluechanged", this._onCharacteristicValueChanged);
+      } catch {}
+      if (stopNotify && typeof this._boundRx.stopNotifications === "function") {
+        try {
+          const p = this._boundRx.stopNotifications();
+          if (p && typeof p.catch === "function") p.catch(() => {});
+        } catch {}
+      }
+      this._boundRx = null;
+    }
+    if (this._boundDevice) {
+      try {
+        this._boundDevice.removeEventListener("gattserverdisconnected", this._onGattDisconnected);
+      } catch {}
+      this._boundDevice = null;
+    }
+    this.gattListenersAttached = false;
+  }
+
   /* ---------------------------------------------------------------- */
   /* connection                                                       */
   /* ---------------------------------------------------------------- */
 
   async connect(nameOverride = "", deviceOverride = null, requestOptions = null) {
+    if (this.server || this._boundDevice || this._boundRx || this.pending) {
+      this.disconnect("准备重新连接");
+    }
     this.disconnecting = false;
     this.gattSummary = null;
+    this.identity = null;
+    this._freshIdentity = false;
+    this.authBoard = 0x04;
+    this.receiveBuffer = new Uint8Array(0);
+    this.notificationQueue = Promise.resolve();
+    this.writeQueue = Promise.resolve();
+
     if (!deviceOverride && !navigator.bluetooth) {
       throw new Error(
         "此浏览器不支持 Web Bluetooth。请使用 Bluefy（iOS）或 Chrome/Edge（桌面/Android）。"
@@ -102,80 +149,92 @@ class NinebotBleClient {
       );
     }
 
-    this.device.addEventListener("gattserverdisconnected", () => {
-      if (this.disconnecting) return;
-      this.handleUnexpectedDisconnect("车辆蓝牙已断开");
-    });
-
-    this.status("正在建立 GATT 连接…");
-    this.server = await this.device.gatt.connect();
-
-    let service = null;
-    let txUuid = UUID_TX_NORDIC;
-    let rxUuid = UUID_RX_NORDIC;
-    try {
-      service = await this.server.getPrimaryService(UUID_SERVICE_NORDIC);
-      this.log(`匹配 Ninebot service=${UUID_SERVICE_NORDIC}`);
-    } catch (error) {
-      this.log(`Nordic 服务未找到：${error.message}`);
-    }
-    if (!service) {
+    if (this.device.gatt?.connected) {
       try {
-        service = await this.server.getPrimaryService(UUID_SERVICE_NINEBOT);
-        txUuid = UUID_TX_NINEBOT;
-        rxUuid = UUID_RX_NINEBOT;
-        this.log(`匹配 Ninebot service=${UUID_SERVICE_NINEBOT}`);
-      } catch (error) {
-        this.log(`Ninebot 服务未找到：${error.message}`);
-      }
-    }
-    if (!service) {
-      await this.logGattInventory();
-      throw new Error("该设备没有官方 Ninebot GATT 服务；可能选错了 BLE 设备，未发送握手。");
+        this.device.gatt.disconnect();
+      } catch {}
+      await sleep(150);
     }
 
-    this.tx = await service.getCharacteristic(txUuid);
-    this.rx = await service.getCharacteristic(rxUuid);
-    this.gattSummary = {
-      deviceName: this.deviceName,
-      serviceUuid: service.uuid,
-      txUuid,
-      rxUuid,
-      writeWithResponse: !!this.tx.properties.write,
-      writeWithoutResponse: !!this.tx.properties.writeWithoutResponse,
-    };
-    this.log(
-      `tx_properties=0x${(this.tx.properties.write ? 0x04 : 0) |
-      (this.tx.properties.writeWithoutResponse ? 0x08 : 0)} write_type=${
-      this.tx.properties.writeWithoutResponse ? "no-response" : "with-response"
-    }`
-    );
+    this.detachGattListeners(false);
+    this._boundDevice = this.device;
+    this.device.addEventListener("gattserverdisconnected", this._onGattDisconnected);
 
-    this.rx.addEventListener("characteristicvaluechanged", (event) => {
-      const value = event.target.value;
-      if (!value) return;
-      const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-      this.notificationQueue = this.notificationQueue
-        .then(() => this.handleNotification(bytes))
-        .catch((error) => this.fail(`处理车辆通知失败：${error.message}`));
-    });
-    await this.rx.startNotifications();
-    this.log("通知通道已启用");
-
-    this.encryption = await Encryption2.create(this.deviceName);
-    this.counter = 2;
-    this.highestReceived = -1;
-    this.receiveBuffer = new Uint8Array(0);
-    this.authenticated = false;
-
-    this.status("蓝牙通道已连接，正在识别车辆…");
     try {
-      await this.precomm();
+      this.status("正在建立 GATT 连接…");
+      this.server = await this.device.gatt.connect();
+
+      let service = null;
+      let txUuid = UUID_TX_NORDIC;
+      let rxUuid = UUID_RX_NORDIC;
+      try {
+        service = await this.server.getPrimaryService(UUID_SERVICE_NORDIC);
+        this.log(`匹配 Ninebot service=${UUID_SERVICE_NORDIC}`);
+      } catch (error) {
+        this.log(`Nordic 服务未找到：${error.message}`);
+      }
+      if (!service) {
+        try {
+          service = await this.server.getPrimaryService(UUID_SERVICE_NINEBOT);
+          txUuid = UUID_TX_NINEBOT;
+          rxUuid = UUID_RX_NINEBOT;
+          this.log(`匹配 Ninebot service=${UUID_SERVICE_NINEBOT}`);
+        } catch (error) {
+          this.log(`Ninebot 服务未找到：${error.message}`);
+        }
+      }
+      if (!service) {
+        await this.logGattInventory();
+        throw new Error("该设备没有官方 Ninebot GATT 服务；可能选错了 BLE 设备，未发送握手。");
+      }
+
+      this.tx = await service.getCharacteristic(txUuid);
+      this.rx = await service.getCharacteristic(rxUuid);
+      this.gattSummary = {
+        deviceName: this.deviceName,
+        serviceUuid: service.uuid,
+        txUuid,
+        rxUuid,
+        writeWithResponse: !!this.tx.properties.write,
+        writeWithoutResponse: !!this.tx.properties.writeWithoutResponse,
+      };
+      this.log(
+        `tx_properties=0x${(this.tx.properties.write ? 0x04 : 0) |
+        (this.tx.properties.writeWithoutResponse ? 0x08 : 0)} write_type=${
+        this.tx.properties.writeWithoutResponse ? "no-response" : "with-response"
+      }`
+      );
+
+      this._boundRx = this.rx;
+      this.rx.addEventListener("characteristicvaluechanged", this._onCharacteristicValueChanged);
+      this.gattListenersAttached = true;
+      await this.rx.startNotifications();
+      this.log("通知通道已启用");
+
+      this.encryption = await Encryption2.create(this.deviceName);
+      this.counter = 2;
+      this.highestReceived = -1;
+      this.receiveBuffer = new Uint8Array(0);
+      this.authenticated = false;
+
+      this.status("蓝牙通道已连接，正在识别车辆…");
+      try {
+        await this.precomm();
+      } catch (error) {
+        if (!this.disconnecting && (this.server || this._boundDevice || this._boundRx)) {
+          this.fail(`读取车辆身份失败：${error.message}`);
+        } else {
+          this.log(`读取车辆身份失败：${error.message}`);
+        }
+        throw error;
+      }
+      return this.identity;
     } catch (error) {
-      this.fail(`读取车辆身份失败：${error.message}`);
+      if (this.server || this._boundDevice || this._boundRx || this.pending) {
+        this.disconnect(`连接失败：${error.message}`, { silent: true });
+      }
       throw error;
     }
-    return this.identity;
   }
 
   async logGattInventory() {
@@ -197,10 +256,12 @@ class NinebotBleClient {
     }
   }
 
-  disconnect(reason = "已断开车辆连接") {
+  disconnect(reason = "已断开车辆连接", options = {}) {
     this.disconnecting = true;
     this.authenticated = false;
+    this._freshIdentity = false;
     this.rejectPending(new Error(reason));
+    this.detachGattListeners(Boolean(this.server && this.server.connected));
     try {
       if (this.server && this.server.connected) this.server.disconnect();
     } catch (error) {
@@ -209,12 +270,25 @@ class NinebotBleClient {
     this.server = null;
     this.tx = null;
     this.rx = null;
-    this.listener.onDisconnected?.(reason);
+    this.receiveBuffer = new Uint8Array(0);
+    this.notificationQueue = Promise.resolve();
+    this.writeQueue = Promise.resolve();
+    if (!options.silent) {
+      this.listener.onDisconnected?.(reason);
+    }
   }
 
   handleUnexpectedDisconnect(reason) {
     this.authenticated = false;
+    this._freshIdentity = false;
     this.rejectPending(new Error(reason));
+    this.detachGattListeners(false);
+    this.server = null;
+    this.tx = null;
+    this.rx = null;
+    this.receiveBuffer = new Uint8Array(0);
+    this.notificationQueue = Promise.resolve();
+    this.writeQueue = Promise.resolve();
     this.listener.onDisconnected?.(reason);
   }
 
@@ -337,6 +411,11 @@ class NinebotBleClient {
     } else {
       const decoded = await this.encryption.decryptFrame(wireFrame);
       if (!decoded.valid) {
+        if (!request.failOnTimeout) {
+          this.receiveBuffer = new Uint8Array(0);
+          this.rejectPending(new Error("车辆响应 MAC 校验失败（本机密钥可能已失效）"));
+          return;
+        }
         throw new Error("车辆响应 MAC 校验失败");
       }
       if (decoded.counter <= this.highestReceived) return;
@@ -346,6 +425,11 @@ class NinebotBleClient {
     }
 
     if (plain.length < 7 || plain.length !== (plain[2] & 0xff) + 7) {
+      if (!request.failOnTimeout) {
+        this.receiveBuffer = new Uint8Array(0);
+        this.rejectPending(new Error("车辆响应长度字段不一致"));
+        return;
+      }
       throw new Error("车辆响应长度字段不一致");
     }
     if (request.predicate(plain)) {
@@ -376,6 +460,7 @@ class NinebotBleClient {
       const request = {
         predicate,
         initial,
+        failOnTimeout,
         resolve,
         reject,
         interim,
@@ -442,15 +527,30 @@ class NinebotBleClient {
     );
   }
 
-  async precomm() {
+  async precomm(options = {}) {
+    const failOnTimeout = options.failOnTimeout !== false;
     let frame;
     let board = 0x04;
     if (this.authBoardMode === "0x09") {
       board = 0x09;
-      frame = await this.precommWithBoard(0x09, 6000, true);
+      frame = await this.precommWithBoard(0x09, 6000, failOnTimeout);
     } else if (this.authBoardMode === "0x04") {
       board = 0x04;
-      frame = await this.precommWithBoard(0x04, 6000, true);
+      frame = await this.precommWithBoard(0x04, 6000, failOnTimeout);
+    } else if (this.identity?.authBoard === 0x09) {
+      try {
+        board = 0x09;
+        frame = await this.precommWithBoard(0x09, 3500, false);
+      } catch (error) {
+        if (error?.message === "TIMEOUT" && this.server && this.server.connected) {
+          this.log("0x09 握手无应答，自动尝试 0x04 (BLE)…");
+          this.receiveBuffer = new Uint8Array(0);
+          board = 0x04;
+          frame = await this.precommWithBoard(0x04, 4500, failOnTimeout);
+        } else {
+          throw error;
+        }
+      }
     } else {
       try {
         board = 0x04;
@@ -460,7 +560,7 @@ class NinebotBleClient {
           this.log("0x04 握手无应答，自动尝试 0x09 (VCU/中控)…");
           this.receiveBuffer = new Uint8Array(0);
           board = 0x09;
-          frame = await this.precommWithBoard(0x09, 4500, true);
+          frame = await this.precommWithBoard(0x09, 4500, failOnTimeout);
         } else {
           throw error;
         }
@@ -486,6 +586,7 @@ class NinebotBleClient {
       serial,
       authBoard: this.authBoard
     };
+    this._freshIdentity = true;
     this.log(
       `Vehicle identity serial=${serial.slice(0, 2)}****${serial.slice(-4)} saved_key=${savedKey} auth_board=0x${this.authBoard.toString(16).padStart(2, "0")}`
     );
@@ -493,19 +594,30 @@ class NinebotBleClient {
     return this.identity;
   }
 
-  async login(key16) {
-    const identity = await this.precomm();
+  async login(key16, options = {}) {
+    const disconnectOnFail = options.disconnectOnFail === true;
+    const identity =
+      this.identity && this._freshIdentity
+        ? this.identity
+        : await this.precomm({ failOnTimeout: disconnectOnFail });
     if (!identity.savedKey) throw new Error("车辆没有已保存的 BLE 密码，请先临时配对");
+    this._freshIdentity = false;
+    this.receiveBuffer = new Uint8Array(0);
     await this.encryption.establish(key16, identity.authParameter);
     this.counter = 2;
     this.highestReceived = -1;
-    await this.authenticate(identity.serialBytes);
+    await this.authenticate(identity.serialBytes, {
+      disconnectOnFail,
+      timeoutMs: options.timeoutMs ?? 6000
+    });
   }
 
   async pair() {
     const identity = this.identity || (await this.precomm());
+    this._freshIdentity = false;
     const board = identity.authBoard || this.authBoard || 0x04;
     const secret = randomBytes(32);
+    this.receiveBuffer = new Uint8Array(0);
     await this.encryption.establish(secret.slice(0, 16), identity.authParameter);
     this.counter = 2;
     this.highestReceived = -1;
@@ -539,16 +651,28 @@ class NinebotBleClient {
     return secret.slice(0, 16);
   }
 
-  async authenticate(serialBytes) {
+  async authenticate(serialBytes, options = {}) {
     const board = this.authBoard || 0x04;
-    const reply = await this.requestSession(
-      concat(new Uint8Array([0x5a, 0xa5, 0x0e, PROTOCOL2_BT_ID, board, 0x5d, 0x00]), serialBytes),
-      (f) => f.length >= 7 && f[3] === board && f[5] === 0x5d,
-      6000
-    );
-    if (reply[6] !== 1) throw new Error("车辆拒绝认证");
-    this.authenticated = true;
-    this.listener.onAuthenticated?.();
+    const disconnectOnFail = options.disconnectOnFail !== false;
+    const timeoutMs = options.timeoutMs ?? 6000;
+    try {
+      const reply = await this.requestSession(
+        concat(new Uint8Array([0x5a, 0xa5, 0x0e, PROTOCOL2_BT_ID, board, 0x5d, 0x00]), serialBytes),
+        (f) => f.length >= 7 && f[3] === board && f[5] === 0x5d,
+        timeoutMs,
+        null,
+        false,
+        disconnectOnFail
+      );
+      if (reply[6] !== 1) throw new Error("车辆拒绝认证");
+      this.authenticated = true;
+      this.listener.onAuthenticated?.();
+    } catch (error) {
+      if (error?.message === "TIMEOUT") {
+        throw new Error("认证超时（本机保存的密钥可能已失效，请重新临时配对）");
+      }
+      throw error;
+    }
   }
 
   /* ---------------------------------------------------------------- */
