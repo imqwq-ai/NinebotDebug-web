@@ -11,12 +11,14 @@ import {
   decodeCellsBlock,
   decodeManufactureDate,
   decodeRegisterPreview,
+  detectCapacityScale,
   formatBmsScanReportText,
   formatChargeLogText,
   formatDiagReportText,
   isPlausibleDualTemp,
   isPlausibleSoh07,
   normalizeCapacityMah,
+  normalizeRemainingCapacityMah,
   readChargingSample,
   readInt16LE,
   readUintLE,
@@ -816,4 +818,109 @@ describe('v0.9.10 A35+ FW 0x0916 0x41..0x4F 15串铁锂读取与 SN 切片隔离
   })
 })
 
+describe('v0.9.12 低电量剩余容量单位修正与 0x07 超时回退保护', () => {
+  it('detectCapacityScale 与 normalizeRemainingCapacityMah 区分 1mAh 与 ×10mAh 协议', () => {
+    // 1 mAh 协议（如 25Ah / 16.25Ah）
+    expect(detectCapacityScale(16250, 25000)).toBe(1)
+    expect(normalizeRemainingCapacityMah(3600, 16250, 25000)).toBe(3600)
+    expect(normalizeRemainingCapacityMah(800, 16250, 25000)).toBe(800)
+    expect(normalizeRemainingCapacityMah(0, 16250, 25000)).toBe(0)
+
+    // 无参考满容/设计容时默认按 1mAh 解释，不盲目 ×10
+    expect(detectCapacityScale(null, null)).toBe(1)
+    expect(normalizeRemainingCapacityMah(3600, null, null)).toBe(3600)
+    expect(normalizeRemainingCapacityMah(450, null, null)).toBe(450)
+
+    // 老款 ×10 mAh 协议（如 24Ah / 25Ah 写作 2400 / 2500）
+    expect(detectCapacityScale(2400, 2500)).toBe(10)
+    expect(normalizeRemainingCapacityMah(480, 2400, 2500)).toBe(4800)
+    expect(normalizeRemainingCapacityMah(0, 2400, 2500)).toBe(0)
+  })
+
+  it('低电量 19% 全景诊断正确显示 3600mAh (3.60Ah / 22%) 且不误报 222%', async () => {
+    const c13 = [3276, 3278, 3276, 3273, 3275, 3278, 3275, 3278, 3276, 3278, 3271, 3278, 3272]
+    const { prober } = makeProber({
+      '01:b5': u16(19),
+      '01:33': u16(4913),
+      '01:1e': u16(228),
+      '07:32': u16(19),
+      '07:34': u16(4913),
+      '07:18': u16(25000),
+      '07:19': u16(16250),
+      '07:31': u16(3600),
+      '07:3b': u16(3600),
+      '07:10': ascii('VLAU0000000001'),
+      '07:41:2': u16(3276),
+      '07:41:26': cellsBytes(c13),
+      '07:4e:2': u16(3272),
+      '07:4f:2': u16(3274),
+    })
+
+    const report = await runBatteryDiag(
+      prober,
+      { serial: 'NADB0000000001', modelName: 'A35+', authBoard: 0x04, appVersion: '0.9.12' },
+      { paceMs: 0 },
+    )
+
+    expect(report.summary.bmsRemMah).toBe(3600)
+    const fccFinding = report.findings.find((f) => f.title === 'BMS 满充学习容量 (FCC) 明显偏低')
+    expect(fccFinding).toBeDefined()
+    expect(fccFinding!.detail).toContain('当前剩余 3.60 Ah ÷ 16.25 Ah ≈ 22%')
+    expect(fccFinding!.detail).not.toContain('222%')
+
+    const text = formatDiagReportText(report)
+    expect(text).toContain('BMS剩余=3600mAh')
+    expect(text).toContain('[0x07:0x31] OK')
+    expect(text).toContain('3600 mAh (3.60 Ah)')
+    expect(text).not.toContain('@×10mAh')
+  })
+
+  it('readChargingSample 低电量时按 0x19 满充单位解析剩余容量 800mAh', async () => {
+    const { prober } = makeProber({
+      '01:b5': u16(5),
+      '01:33': u16(4720),
+      '07:32': u16(5),
+      '07:34': u16(4720),
+      '07:33': u16(200),
+      '07:31': u16(800),
+      '07:19': u16(16250),
+    })
+    const sample = await readChargingSample(prober, 0x07, 500, 0)
+    expect(sample.bmsFullMah).toBe(16250)
+    expect(sample.bmsRemMah).toBe(800)
+  })
+
+  it('0x07:0x34 超时时优先用单体电压之和而非标称 48.00V，且 0x07:0x1b 超时不把 0x59=0 误报为 0 次循环', async () => {
+    const first13 = Array.from({ length: 13 }, () => 3260)
+    const { prober } = makeProber({
+      '01:b5': u16(39),
+      '01:33': u16(4889),
+      '07:32': u16(39),
+      '07:34': 'timeout',
+      '07:1a': u16(4800),
+      '07:18': u16(25000),
+      '07:19': u16(16250),
+      '07:31': u16(6622),
+      '07:1b': 'timeout',
+      '07:59': u16(0),
+      '07:41:2': u16(3260),
+      '07:41:26': cellsBytes(first13),
+      '07:4e:2': u16(3260),
+      '07:4f:2': u16(3260),
+    })
+
+    const report = await runBatteryDiag(
+      prober,
+      { serial: 'NADB0000000001', modelName: 'A35+', authBoard: 0x04, appVersion: '0.9.12' },
+      { paceMs: 0 },
+    )
+
+    expect(report.summary.bmsVoltageV).toBeCloseTo(48.9, 2)
+    expect(report.summary.bmsDesignVoltageV).toBeCloseTo(48.0, 2)
+    expect(report.summary.bmsCycles).toBeNull()
+    const bmsFinding = report.findings.find((f) => f.title === '已读到原厂锂电 BMS 遥测')
+    expect(bmsFinding!.detail).toContain('总压 48.90V')
+    expect(bmsFinding!.detail).not.toContain('循环 0 次')
+  })
+})
 

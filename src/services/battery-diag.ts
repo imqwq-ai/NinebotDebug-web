@@ -216,6 +216,34 @@ export function normalizeCapacityMah(raw: number | null): number | null {
   return null
 }
 
+export function detectCapacityScale(fullRaw: number | null, designRaw: number | null): 1 | 10 {
+  if (
+    (fullRaw !== null && fullRaw >= 5000 && fullRaw <= 150000) ||
+    (designRaw !== null && designRaw >= 5000 && designRaw <= 150000)
+  ) {
+    return 1
+  }
+  if (
+    (fullRaw !== null && fullRaw >= 500 && fullRaw < 5000) ||
+    (designRaw !== null && designRaw >= 500 && designRaw < 5000)
+  ) {
+    return 10
+  }
+  return 1
+}
+
+export function normalizeRemainingCapacityMah(
+  raw: number | null,
+  fullRaw: number | null = null,
+  designRaw: number | null = null,
+): number | null {
+  if (raw === null || raw < 0 || raw > 150000) return null
+  if ((fullRaw !== null && fullRaw > 0) || (designRaw !== null && designRaw > 0)) {
+    return raw * detectCapacityScale(fullRaw, designRaw)
+  }
+  return raw
+}
+
 export function decodeManufactureDate(data: Uint8Array | null | undefined): string | null {
   const raw = readUintLE(data)
   if (raw === null || raw === 0) return null
@@ -247,6 +275,13 @@ function formatBmsCapacity(data: Uint8Array): string {
   if (raw >= 500 && raw < 5000) {
     return `${raw} (${((raw * 10) / 1000).toFixed(1)} Ah @×10mAh)`
   }
+  return `${raw}`
+}
+
+function formatBmsRemCapacity(data: Uint8Array): string {
+  const raw = readUintLE(data)
+  if (raw === null) return '—'
+  if (raw <= 150000) return `${raw} mAh (${(raw / 1000).toFixed(2)} Ah)`
   return `${raw}`
 }
 
@@ -540,7 +575,7 @@ const buildFullBmsProbes = (module: number, prefix: string): DiagProbeDef[] => {
       length: 2,
       label: 'BMS 剩余容量',
       retryOnTimeout: isEmoped07,
-      decode: formatBmsCapacity,
+      decode: formatBmsRemCapacity,
     },
     {
       id: `${prefix}_current`,
@@ -745,7 +780,7 @@ export const BMS07_EXT_PROBES: Array<DiagProbeDef & { triggerMissingIndex: numbe
     length: 2,
     label: 'BMS 扩展剩余容量 (0x8A)',
     triggerMissingIndex: 0x31,
-    decode: formatBmsCapacity,
+    decode: formatBmsRemCapacity,
   },
 ]
 
@@ -1221,16 +1256,16 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
   const v1a = bmsV1a !== null ? bmsV1a * 0.01 : null
   const v34 = bmsV34 !== null ? bmsV34 * 0.01 : null
   const bmsDesignVoltageV = v1a !== null && v1a >= 20 && v1a <= 100 ? v1a : null
-  // 0x34 才是 BMS 实时总压；0x1A 是标称设计电压，仅作无 0x34 时的兜底
-  const bmsVoltageV = v34 !== null && v34 >= 20 && v34 <= 100 ? v34 : bmsDesignVoltageV
 
   const bmsDesignMahRaw = bmsModule ? valOf(bmsModule, 0x18) ?? valOf(bmsModule, 0x13) : null
   const bmsFullMahRaw = bmsModule ? valOf(bmsModule, 0x19) : null
   const bmsRemMahRaw = bmsModule ? valOf(bmsModule, 0x31) ?? valOf(bmsModule, 0x8a) : null
   const bmsDesignMah = normalizeCapacityMah(bmsDesignMahRaw)
   const bmsFullMah = normalizeCapacityMah(bmsFullMahRaw)
-  const bmsRemMah = normalizeCapacityMah(bmsRemMahRaw)
-  const bmsCycles = bmsModule ? valOf(bmsModule, 0x1b) ?? valOf(bmsModule, 0x59) : null
+  const bmsRemMah = normalizeRemainingCapacityMah(bmsRemMahRaw, bmsFullMahRaw, bmsDesignMahRaw)
+  const cycles1b = bmsModule ? valOf(bmsModule, 0x1b) : null
+  const cycles59 = bmsModule ? valOf(bmsModule, 0x59) : null
+  const bmsCycles = cycles1b ?? (cycles59 !== null && cycles59 > 0 ? cycles59 : null)
 
   const bmsCurrEntry = bmsModule ? findOk(bmsModule, 0x33) : undefined
   const bmsCurrRaw = bmsCurrEntry ? readInt16LE(bmsCurrEntry.rawBytes) : null
@@ -1325,6 +1360,20 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
   const cellMinMv = bmsCellsMv.length > 0 ? Math.min(...bmsCellsMv) : null
   const cellMaxMv = bmsCellsMv.length > 0 ? Math.max(...bmsCellsMv) : null
   const cellDeltaMv = cellMinMv !== null && cellMaxMv !== null ? cellMaxMv - cellMinMv : null
+
+  // 0x34 才是 BMS 实时总压；超时时优先用单体电压之和，0x07 绝不回退到静态标称电压 0x1A
+  const cellsSumV =
+    bmsCellsMv.length >= 10
+      ? Math.round(bmsCellsMv.reduce((acc, mv) => acc + mv, 0) / 10) / 100
+      : null
+  const bmsVoltageV =
+    v34 !== null && v34 >= 20 && v34 <= 100
+      ? v34
+      : cellsSumV !== null && cellsSumV >= 20 && cellsSumV <= 100
+        ? cellsSumV
+        : bmsModule === 0x07
+          ? null
+          : bmsDesignVoltageV
 
   // 仪表 DIS (0x01)
   const disSocRaw = valOf(0x01, 0xb5)
@@ -1974,11 +2023,13 @@ export async function readChargingSample(
 
   const bRem = await readOne(bmsModule, 0x31)
   if (sample.disconnected) return sample
-  sample.bmsRemMah = normalizeCapacityMah(readUintLE(bRem))
+  const bRemRaw = readUintLE(bRem)
 
   const bFull = await readOne(bmsModule, 0x19)
   if (sample.disconnected) return sample
-  sample.bmsFullMah = normalizeCapacityMah(readUintLE(bFull))
+  const bFullRaw = readUintLE(bFull)
+  sample.bmsFullMah = normalizeCapacityMah(bFullRaw)
+  sample.bmsRemMah = normalizeRemainingCapacityMah(bRemRaw, bFullRaw, null)
 
   const bTemp = await readOne(bmsModule, bmsModule === 0x07 ? 0x36 : 0x35)
   if (sample.disconnected) return sample

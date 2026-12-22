@@ -49,7 +49,7 @@ import {
 } from '../services/battery-diag'
 import RiskDialog from '../components/RiskDialog.vue'
 
-const VERSION = '0.9.11'
+const VERSION = '0.9.12'
 const RISK_PHRASE = '我已阅读以上内容并同意继续使用'
 
 const {
