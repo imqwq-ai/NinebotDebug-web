@@ -15,5 +15,5 @@ export const router = createRouter({
 })
 
 router.afterEach(() => {
-  document.title = '九号调试'
+  document.title = '九号极客座舱'
 })

@@ -1,7 +1,7 @@
 {
-  "name": "九号调试",
-  "short_name": "九号调试",
-  "description": "Ninebot BLE 调试工具：车型固件刷写 / 电池容量标定 / 灯条颜色",
+  "name": "九号极客座舱",
+  "short_name": "九号极客",
+  "description": "九号极客座舱：真实续航引擎 / GPS+BLE 骑行 HUD / 行程能耗账本 / 15 串电芯与充电曲线 / 整车只读透视",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

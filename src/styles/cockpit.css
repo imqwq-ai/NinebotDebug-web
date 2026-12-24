@@ -1,0 +1,830 @@
+/* =========================================================================
+   九号极客座舱 —— 移动端 App 级样式（Vanilla CSS · 零外部图表依赖）
+   色系延续深邃墨黑底 + 薄荷绿 (#2ee08a) + 琥珀 (#f2c14e) + 珊瑚红 (#ff7a72) + 青色 (#38bdf8)
+   ========================================================================= */
+
+:root,
+:root[data-theme='dark'] {
+  --regen: #38bdf8;
+  --regen-soft: rgba(56, 189, 248, 0.14);
+  --tabbar-bg: rgba(11, 16, 18, 0.92);
+}
+
+:root[data-theme='light'] {
+  --regen: #0284c7;
+  --regen-soft: rgba(2, 132, 199, 0.11);
+  --tabbar-bg: rgba(255, 255, 255, 0.94);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.app-shell {
+  min-height: 100%;
+}
+
+.page.cockpit-page {
+  padding-bottom: calc(92px + env(safe-area-inset-bottom, 0px));
+}
+
+/* 顶部操作区 */
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 560;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.pill-btn.on {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  color: var(--accent);
+}
+.pill-btn:active {
+  transform: scale(0.96);
+}
+
+/* 紧凑连接栏 */
+.conn-bar {
+  padding: 12px 14px;
+}
+.conn-bar-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.conn-id {
+  min-width: 0;
+  flex: 1;
+}
+.conn-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 640;
+  color: var(--text);
+}
+.conn-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conn-cta {
+  flex: none;
+}
+.demo-banner {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 11.5px;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.demo-banner button {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: var(--warn);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 640;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
+}
+
+/* 控制条（遥测 / GPS / 速度源） */
+.ctrl-strip {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.ctrl-strip .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+/* HUD 主仪表 */
+.hud-hero {
+  padding: 16px 14px 14px;
+}
+.hud-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.hud-top .seg button {
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+.hud-speed-block {
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 8px;
+  padding: 18px 0 10px;
+}
+.hud-speed-num {
+  font-size: clamp(64px, 18vw, 84px);
+  font-weight: 760;
+  line-height: 0.94;
+  letter-spacing: -2px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.hud-speed-unit {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--dim);
+}
+.hud-speed-unit small {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--accent);
+}
+
+.hud-speed-compare {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+.cmp-cell {
+  padding: 8px 6px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  text-align: center;
+}
+.cmp-k {
+  display: block;
+  font-size: 10.5px;
+  color: var(--dim);
+}
+.cmp-v {
+  display: block;
+  margin-top: 2px;
+  font-size: 14px;
+  font-weight: 640;
+  color: var(--text);
+}
+.cmp-v.is-capped {
+  color: var(--warn);
+}
+
+/* 双向功率条 */
+.power-meter {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line);
+}
+.power-hd {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.power-val {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--accent);
+}
+.power-val.regen {
+  color: var(--regen);
+}
+.power-val.high {
+  color: var(--warn);
+}
+.power-peaks {
+  font-size: 11px;
+  color: var(--dim);
+}
+.bi-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+.bi-center {
+  position: absolute;
+  left: 25%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--line-2);
+}
+.bi-fill-regen {
+  position: absolute;
+  right: 75%;
+  top: 0;
+  bottom: 0;
+  background: var(--regen);
+  border-radius: 999px 0 0 999px;
+  transition: width 0.2s ease;
+}
+.bi-fill-drive {
+  position: absolute;
+  left: 25%;
+  top: 0;
+  bottom: 0;
+  background: var(--accent);
+  border-radius: 0 999px 999px 0;
+  transition: width 0.2s ease;
+}
+.bi-fill-drive.high {
+  background: var(--warn);
+}
+.bi-fill-drive.peak {
+  background: var(--danger);
+}
+
+.spark-svg {
+  width: 100%;
+  height: 36px;
+  margin-top: 8px;
+  display: block;
+}
+.spark-line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.spark-zero {
+  stroke: var(--line-2);
+  stroke-dasharray: 3 3;
+  stroke-width: 1;
+}
+
+/* 4格遥测小块 */
+.metric-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 12px;
+}
+.metric-cell {
+  padding: 8px 6px;
+  border-radius: 11px;
+  background: var(--surface-2);
+  min-width: 0;
+}
+.metric-cell .mk {
+  display: block;
+  font-size: 10.5px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+.metric-cell .mv {
+  display: block;
+  margin-top: 2px;
+  font-size: 14px;
+  font-weight: 660;
+  color: var(--text);
+  white-space: nowrap;
+}
+.metric-cell .mv small {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--dim);
+}
+.metric-cell .mv.warn {
+  color: var(--warn);
+}
+.metric-cell .mv.ok {
+  color: var(--ok);
+}
+
+/* 真实续航对比卡 */
+.range-hero-row {
+  display: grid;
+  grid-template-columns: 1.2fr 1fr;
+  gap: 10px;
+  align-items: end;
+}
+.range-primary-label {
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.range-primary-val {
+  font-size: 40px;
+  font-weight: 760;
+  line-height: 1.05;
+  letter-spacing: -1px;
+  color: var(--accent);
+}
+.range-primary-val small {
+  font-size: 14px;
+  font-weight: 580;
+  color: var(--dim);
+  margin-left: 2px;
+}
+.range-sub-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  text-align: right;
+}
+.range-sub-line {
+  font-size: 12px;
+  color: var(--text-2);
+}
+.range-sub-line b {
+  color: var(--text);
+}
+
+.range-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+}
+.rbar-row {
+  display: grid;
+  grid-template-columns: 82px 1fr 56px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+}
+.rbar-lbl {
+  color: var(--dim);
+  white-space: nowrap;
+}
+.rbar-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+.rbar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+.rbar-fill.safe {
+  background: var(--accent);
+}
+.rbar-fill.true {
+  background: var(--ok);
+  opacity: 0.65;
+}
+.rbar-fill.official {
+  background: var(--warn);
+}
+.rbar-val {
+  text-align: right;
+  font-weight: 600;
+  color: var(--text-2);
+}
+
+.preset-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.preset-btn {
+  padding: 8px 6px;
+  border-radius: 10px;
+  border: 1px solid var(--line-2);
+  background: var(--surface);
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.preset-btn b {
+  display: block;
+  font-size: 11.5px;
+  color: var(--text);
+}
+.preset-btn span {
+  display: block;
+  margin-top: 2px;
+  font-size: 10px;
+  color: var(--dim);
+}
+.preset-btn.on {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.preset-btn.on b {
+  color: var(--accent);
+}
+.range-slider {
+  width: 100%;
+  accent-color: var(--accent);
+}
+
+/* 15串电芯柱状图 */
+.cell-chart {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.cell-chart-hd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.cell-chart-title {
+  font-size: 13px;
+  font-weight: 640;
+  color: var(--text);
+}
+.cell-chart-sub {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.cell-chart-sub .txt-ok {
+  color: var(--ok);
+}
+.cell-chart-sub .txt-warn {
+  color: var(--warn);
+}
+.cell-focus {
+  text-align: right;
+  flex: none;
+}
+.cell-focus-k {
+  display: block;
+  font-size: 10.5px;
+  color: var(--dim);
+}
+.cell-focus-v {
+  display: block;
+  font-size: 14px;
+  font-weight: 680;
+  color: var(--accent);
+}
+.cell-bars-wrap {
+  position: relative;
+  height: 116px;
+  padding-top: 6px;
+}
+.cell-avg-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  border-top: 1px dashed var(--line-2);
+  pointer-events: none;
+  z-index: 1;
+}
+.cell-bars {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  gap: 3px;
+  height: 100%;
+}
+.cell-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  min-width: 0;
+}
+.cell-bar-track {
+  width: 100%;
+  flex: 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.cell-bar-fill {
+  display: block;
+  width: 100%;
+  max-width: 16px;
+  border-radius: 4px 4px 2px 2px;
+  background: var(--accent);
+  opacity: 0.72;
+  transition: height 0.25s ease, opacity 0.15s;
+}
+.cell-bar-fill.is-max {
+  background: var(--warn);
+  opacity: 1;
+}
+.cell-bar-fill.is-min {
+  background: var(--regen);
+  opacity: 0.95;
+}
+.cell-bar-fill.is-min-warn {
+  background: var(--danger);
+  opacity: 1;
+}
+.cell-col.selected .cell-bar-fill {
+  opacity: 1;
+  outline: 1px solid var(--text);
+}
+.cell-idx {
+  font-size: 9.5px;
+  color: var(--dim);
+  line-height: 1;
+}
+.cell-col.selected .cell-idx {
+  color: var(--text);
+  font-weight: 700;
+}
+.cell-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 10.5px;
+  color: var(--dim);
+}
+.cell-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.lg-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  display: inline-block;
+}
+.lg-dot.max {
+  background: var(--warn);
+}
+.lg-dot.min {
+  background: var(--regen);
+}
+.lg-dot.min.warn {
+  background: var(--danger);
+}
+.lg-line {
+  width: 12px;
+  height: 0;
+  border-top: 1px dashed var(--text-2);
+  display: inline-block;
+}
+
+/* 充电 SVG 曲线 */
+.charge-curve {
+  margin-top: 10px;
+}
+.charge-verdict {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.svg-chart-box {
+  margin-top: 8px;
+  padding: 10px 10px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.svg-chart {
+  width: 100%;
+  height: 110px;
+  display: block;
+}
+.svg-grid {
+  stroke: var(--line);
+  stroke-width: 1;
+}
+.svg-line-pwr {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.svg-line-volt {
+  fill: none;
+  stroke: var(--warn);
+  stroke-width: 1.5;
+  stroke-dasharray: 4 3;
+  stroke-linejoin: round;
+}
+.svg-legend {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 10.5px;
+  color: var(--dim);
+}
+.svg-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.lg-seg {
+  width: 14px;
+  height: 0;
+  display: inline-block;
+}
+.lg-seg.pwr {
+  border-top: 2px solid var(--accent);
+}
+.lg-seg.volt {
+  border-top: 1.6px dashed var(--warn);
+}
+
+/* 历史体检趋势 */
+.trend-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.trend-item {
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+/* 整车透视功能开关徽标 */
+.flag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 10px;
+}
+.flag-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: 11.5px;
+  color: var(--dim);
+}
+.flag-pill.on {
+  background: var(--ok-soft);
+  color: var(--text);
+}
+.flag-pill b {
+  font-size: 10.5px;
+  font-weight: 650;
+}
+.flag-pill.on b {
+  color: var(--ok);
+}
+
+/* 工程区安全门 */
+.eng-lock-card {
+  padding: 16px 14px;
+  text-align: left;
+}
+.eng-unlocked-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.eng-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* 行程卡片 */
+.trip-item {
+  padding: 10px 0;
+  border-bottom: 1px dashed var(--line);
+}
+.trip-item:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.trip-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.trip-km {
+  font-size: 15px;
+  font-weight: 680;
+  color: var(--text);
+}
+.trip-meta {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+/* 底部 4 Tab 导航栏 */
+.tabbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 60;
+  background: var(--tabbar-bg);
+  backdrop-filter: blur(14px);
+  border-top: 1px solid var(--line);
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+}
+.tabbar-inner {
+  max-width: 560px;
+  margin: 0 auto;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+.tab-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 48px;
+  padding: 4px 2px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--dim);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.tab-btn svg {
+  width: 20px;
+  height: 20px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.tab-btn.on {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 650;
+}
+.tab-btn:active {
+  transform: scale(0.96);
+}
+.tab-btn:focus {
+  outline: none;
+}
+.tab-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.cockpit-page .kv {
+  grid-template-columns: 114px 1fr;
+}

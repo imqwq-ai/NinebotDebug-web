@@ -13,6 +13,7 @@ import { toHex } from '../core/bytes'
 import { maskSerial } from '../data/sn-models'
 import { decodeCapacity, disVoltageLabel, formatCapacity, nominalVoltage } from '../protocol/bfg'
 import type { GattSummary, ProbeReadResult } from '../protocol/types'
+import { loadJson, saveJson } from './storage'
 
 export type DiagGroup = 'dis' | 'bms' | 'bfg' | 'vcu'
 
@@ -305,6 +306,11 @@ export function isPlausibleDualTemp(data: Uint8Array | null | undefined): boolea
   const t1 = b0 - 20
   const t2 = b1 - 20
   return t1 >= -10 && t1 <= 80 && t2 >= -10 && t2 <= 80 && Math.abs(t1 - t2) <= 25
+}
+
+export function decode07TempPair(data: Uint8Array | null | undefined): [number, number] | null {
+  if (!data || !isPlausibleDualTemp(data)) return null
+  return [(data[0]! & 0xff) - 20, (data[1]! & 0xff) - 20]
 }
 
 export function isPlausibleSoh07(data: Uint8Array | null | undefined): boolean {
@@ -1393,7 +1399,7 @@ export function analyzeBatteryDiag(entries: DiagEntry[]): {
   const disEnergyWh = valOf(0x01, 0x1e)
   const refSoc = disSoc ?? bmsSoc
   const disInferredFullWh =
-    disEnergyWh !== null && disEnergyWh > 0 && refSoc !== null && refSoc >= 10 && refSoc <= 100
+    disEnergyWh !== null && disEnergyWh > 0 && refSoc !== null && refSoc >= 5 && refSoc <= 100
       ? Math.round(disEnergyWh / (refSoc / 100))
       : disEnergyWh !== null && disEnergyWh > 0
         ? disEnergyWh
@@ -2074,4 +2080,104 @@ export function formatChargeLogText(samples: ChargeSample[], meta: DiagMeta = {}
 
   return lines.join('\n')
 }
+
+/* ------------------------------------------------------------------ */
+/* 体检历史存档 & 趋势对比（不保存任何真实序列号）                      */
+/* ------------------------------------------------------------------ */
+
+const DIAG_HISTORY_KEY = 'diagHistory'
+const MAX_DIAG_HISTORY = 30
+
+export interface DiagHistoryEntry {
+  id: string
+  timestamp: string
+  odoKm: number | null
+  disSoc: number | null
+  bmsSoc: number | null
+  bmsFullMah: number | null
+  bmsRemMah: number | null
+  bmsVoltageV: number | null
+  bmsSoh: number | null
+  bmsCycles: number | null
+  cellCount: number
+  cellMinMv: number | null
+  cellMaxMv: number | null
+  cellDeltaMv: number | null
+  minCellIndex: number | null
+}
+
+export interface DiagHistoryDiff {
+  deltaKm: number | null
+  deltaFullMah: number | null
+  deltaSpreadMv: number | null
+  deltaCycles: number | null
+  deltaRemMah: number | null
+}
+
+export function extractDiagOdoKm(entries: DiagEntry[]): number | null {
+  const odo = entries.find((e) => e.ok && e.module === 0x01 && e.index === 0xb7 && e.rawBytes)
+  const raw = readUintLE(odo?.rawBytes)
+  if (raw === null || raw < 0) return null
+  return Math.round(raw) / 1000
+}
+
+export function loadDiagHistory(): DiagHistoryEntry[] {
+  const list = loadJson<DiagHistoryEntry[]>(DIAG_HISTORY_KEY, [])
+  return Array.isArray(list) ? list.slice(0, MAX_DIAG_HISTORY) : []
+}
+
+export function clearDiagHistory(): void {
+  saveJson(DIAG_HISTORY_KEY, [])
+}
+
+export function recordDiagHistory(report: BatteryDiagReport): DiagHistoryEntry[] {
+  const s = report.summary
+  let minCellIndex: number | null = null
+  if (s.bmsCellsMv.length > 0 && s.cellMinMv !== null) {
+    const idx = s.bmsCellsMv.indexOf(s.cellMinMv)
+    if (idx >= 0) minCellIndex = idx + 1
+  }
+  const entry: DiagHistoryEntry = {
+    id: `${report.timestamp}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: report.timestamp,
+    odoKm: extractDiagOdoKm(report.entries),
+    disSoc: s.disSoc,
+    bmsSoc: s.bmsSoc,
+    bmsFullMah: s.bmsFullMah,
+    bmsRemMah: s.bmsRemMah,
+    bmsVoltageV: s.bmsVoltageV !== null ? Math.round(s.bmsVoltageV * 100) / 100 : null,
+    bmsSoh: s.bmsSoh,
+    bmsCycles: s.bmsCycles,
+    cellCount: s.bmsCellsMv.length,
+    cellMinMv: s.cellMinMv,
+    cellMaxMv: s.cellMaxMv,
+    cellDeltaMv: s.cellDeltaMv,
+    minCellIndex,
+  }
+  const prev = loadDiagHistory()
+  const next = [entry, ...prev].slice(0, MAX_DIAG_HISTORY)
+  saveJson(DIAG_HISTORY_KEY, next)
+  return next
+}
+
+export function diffDiagHistory(curr: DiagHistoryEntry, prev: DiagHistoryEntry): DiagHistoryDiff {
+  const deltaKm =
+    curr.odoKm !== null && prev.odoKm !== null
+      ? Math.round((curr.odoKm - prev.odoKm) * 100) / 100
+      : null
+  const deltaFullMah =
+    curr.bmsFullMah !== null && prev.bmsFullMah !== null
+      ? curr.bmsFullMah - prev.bmsFullMah
+      : null
+  const deltaSpreadMv =
+    curr.cellDeltaMv !== null && prev.cellDeltaMv !== null
+      ? curr.cellDeltaMv - prev.cellDeltaMv
+      : null
+  const deltaCycles =
+    curr.bmsCycles !== null && prev.bmsCycles !== null ? curr.bmsCycles - prev.bmsCycles : null
+  const deltaRemMah =
+    curr.bmsRemMah !== null && prev.bmsRemMah !== null ? curr.bmsRemMah - prev.bmsRemMah : null
+  return { deltaKm, deltaFullMah, deltaSpreadMv, deltaCycles, deltaRemMah }
+}
+
 
