@@ -100,7 +100,7 @@ import RiskDialog from '../components/RiskDialog.vue'
 import CellChart from '../components/CellChart.vue'
 import ChargeCurve from '../components/ChargeCurve.vue'
 
-const VERSION = '1.0.0'
+const VERSION = '1.0.1'
 const RISK_PHRASE = '我已阅读以上内容并同意解锁工程写入区'
 
 type AppTab = 'cockpit' | 'trips' | 'battery' | 'explore'
@@ -128,11 +128,13 @@ const {
   gpsMaxSpeedKmh,
   gpsAccuracyM,
   gpsDistanceKm,
+  gpsFixCount,
+  gpsStatus,
   gpsError,
   startGps,
   stopGps,
   resetStats: resetGpsStats,
-} = useGpsSpeed()
+} = useGpsSpeed((msg, level) => pushLog(msg, level))
 const { wakeSupported, wakeActive, wakeWanted, setWakeLock, toggleWakeLock } = useWakeLock()
 
 /* ------------------------------------------------------------ 环境检测 */
@@ -626,16 +628,15 @@ const primarySpeed = computed(() => {
   return { value: null, label: '待机中' }
 })
 
-const clampedDisplaySpeed = computed(() => {
-  const v = primarySpeed.value.value
-  if (v === null) return null
-  return Math.min(25, Math.round(v))
-})
+const maxCombinedSpeedKmh = computed(() =>
+  Math.max(gpsMaxSpeedKmh.value, liveSnap.value?.maxBleSpeedKmh ?? 0),
+)
 
 const isOverGb25 = computed(() => (primarySpeed.value.value ?? 0) > 25.5)
 
 const powerState = computed(() => {
   const p = liveSnap.value?.livePowerW ?? null
+  const src = liveSnap.value?.powerSource === 'bms' ? ' · BMS实算' : liveSnap.value?.powerSource === 'dis' ? ' · DIS' : ''
   if (p === null) return { text: '—', kind: '', regenWidth: '0%', driveWidth: '0%', tag: '待机' }
   if (p < -15) {
     const pct = Math.min(25, (Math.abs(p) / 400) * 25)
@@ -645,7 +646,7 @@ const powerState = computed(() => {
       kind: 'regen',
       regenWidth: `${pct}%`,
       driveWidth: '0%',
-      tag: isCharging ? '充电中' : '回收',
+      tag: (isCharging ? '充电中' : '回收') + src,
     }
   }
   const pct = Math.min(75, (Math.max(0, p) / 1500) * 75)
@@ -654,7 +655,7 @@ const powerState = computed(() => {
     kind: p >= 1100 ? 'peak' : p >= 700 ? 'high' : '',
     regenWidth: '0%',
     driveWidth: `${pct}%`,
-    tag: p > 15 ? '驱动' : '待机',
+    tag: (p > 15 ? '驱动' : '待机') + src,
   }
 })
 
@@ -1747,8 +1748,9 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <p v-if="gpsError" class="muted" style="margin: -6px 2px 0; color: var(--warn)">
-          GPS: {{ gpsError }}
+        <p v-if="gpsError || (gpsActive && gpsStatus)" class="muted" style="margin: -6px 2px 0; color: var(--warn)">
+          GPS: {{ gpsError || gpsStatus }}
+          <template v-if="!gpsError && gpsActive && gpsFixCount === 0">（已等待首帧定位）</template>
         </p>
 
         <!-- HUD 主仪表 -->
@@ -1777,9 +1779,15 @@ onBeforeUnmount(() => {
 
           <div class="hud-speed-compare tabular">
             <div class="cmp-cell">
-              <span class="cmp-k">GPS 极速</span>
+              <span class="cmp-k">GPS 真速</span>
               <span class="cmp-v">
-                {{ gpsMaxSpeedKmh > 0 ? gpsMaxSpeedKmh.toFixed(1) : '—' }}
+                {{
+                  gpsSpeedKmh !== null
+                    ? gpsSpeedKmh.toFixed(1)
+                    : gpsActive
+                      ? '定位中'
+                      : '未开启'
+                }}
               </span>
             </div>
             <div class="cmp-cell">
@@ -1795,9 +1803,9 @@ onBeforeUnmount(() => {
               </span>
             </div>
             <div class="cmp-cell">
-              <span class="cmp-k">国标表显</span>
-              <span class="cmp-v" :class="{ 'is-capped': isOverGb25 }">
-                {{ clampedDisplaySpeed !== null ? clampedDisplaySpeed : '—' }}
+              <span class="cmp-k">本次极速</span>
+              <span class="cmp-v" :class="{ 'is-capped': maxCombinedSpeedKmh > 25.5 }">
+                {{ maxCombinedSpeedKmh > 0 ? maxCombinedSpeedKmh.toFixed(1) : '—' }}
               </span>
             </div>
           </div>
@@ -1890,11 +1898,11 @@ onBeforeUnmount(() => {
                 极限续航 <b>{{ rangeEstimate.trueRangeKm !== null ? `${rangeEstimate.trueRangeKm.toFixed(1)} km` : '—' }}</b>
               </div>
               <div class="range-sub-line">
-                有效电量 <b>{{ rangeEstimate.effectiveRemMah !== null ? `${(rangeEstimate.effectiveRemMah / 1000).toFixed(2)} Ah` : '—' }}</b>
+                电量 <b>{{ rangeEstimate.effectiveRemMah !== null ? (rangeEstimate.effectiveRemMah / 1000).toFixed(2) : '—' }}</b>
                 / {{ (rangeEstimate.effectiveFullMah / 1000).toFixed(2) }} Ah
               </div>
               <div class="range-sub-line">
-                基准电耗 <b>{{ rangeCfg.consumptionAhPerKm.toFixed(3) }} Ah/km</b> ({{ rangeEstimate.whPerKm }} Wh/km)
+                电耗 <b>{{ rangeCfg.consumptionAhPerKm.toFixed(3) }} Ah/km</b> · {{ rangeEstimate.whPerKm }} Wh/km
               </div>
             </div>
           </div>

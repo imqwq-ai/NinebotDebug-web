@@ -42,6 +42,7 @@ export interface TelemetrySnapshot {
   disPowerW: number | null
   bmsPowerW: number | null
   livePowerW: number | null
+  powerSource: 'dis' | 'bms' | null
   peakPowerW: number
   peakRegenW: number
   disSoc: number | null
@@ -75,6 +76,8 @@ export class TelemetrySession {
   private failCount26 = 0
   private failCountBD = 0
   private failCount74 = 0
+  private disPowerZeroContradictions = 0
+  private disPowerNonZeroSeen = false
   private capReadDone = false
 
   private state: TelemetrySnapshot
@@ -96,6 +99,7 @@ export class TelemetrySession {
       disPowerW: null,
       bmsPowerW: null,
       livePowerW: null,
+      powerSource: null,
       peakPowerW: 0,
       peakRegenW: 0,
       disSoc: null,
@@ -128,7 +132,11 @@ export class TelemetrySession {
   public getSkippedRegisters(): string[] {
     const list: string[] = []
     if (this.failCount26 >= MAX_OPTIONAL_TIMEOUTS) list.push('0x01:0x26')
-    if (this.failCountBD >= MAX_OPTIONAL_TIMEOUTS) list.push('0x01:0xBD')
+    if (this.disPowerZeroContradictions >= MAX_OPTIONAL_TIMEOUTS) {
+      list.push('0x01:0xBD(恒0)')
+    } else if (this.failCountBD >= MAX_OPTIONAL_TIMEOUTS) {
+      list.push('0x01:0xBD')
+    }
     if (this.failCount74 >= MAX_OPTIONAL_TIMEOUTS) list.push('0x01:0x74')
     return list
   }
@@ -205,6 +213,10 @@ export class TelemetrySession {
         const s = readInt16LE(rPwr.data)
         if (s !== null && s >= -5000 && s <= 15000) {
           this.state.disPowerW = s
+          if (s !== 0) {
+            this.disPowerNonZeroSeen = true
+            this.disPowerZeroContradictions = 0
+          }
         }
       } else {
         this.failCountBD++
@@ -312,7 +324,29 @@ export class TelemetrySession {
       this.state.bmsPowerW = null
     }
 
-    this.state.livePowerW = this.state.disPowerW ?? this.state.bmsPowerW
+    const isDisDummyZero =
+      !this.disPowerNonZeroSeen &&
+      this.state.disPowerW === 0 &&
+      this.state.bmsPowerW !== null &&
+      Math.abs(this.state.bmsPowerW) >= 25
+    if (isDisDummyZero) {
+      this.disPowerZeroContradictions++
+      if (this.disPowerZeroContradictions >= MAX_OPTIONAL_TIMEOUTS) {
+        this.failCountBD = MAX_OPTIONAL_TIMEOUTS
+        this.state.disPowerW = null
+      }
+    }
+    const disPowerUsable = this.state.disPowerW !== null && !isDisDummyZero
+    if (disPowerUsable) {
+      this.state.livePowerW = this.state.disPowerW
+      this.state.powerSource = 'dis'
+    } else if (this.state.bmsPowerW !== null) {
+      this.state.livePowerW = this.state.bmsPowerW
+      this.state.powerSource = 'bms'
+    } else {
+      this.state.livePowerW = null
+      this.state.powerSource = null
+    }
     if (this.state.livePowerW !== null) {
       if (this.state.livePowerW > this.state.peakPowerW) {
         this.state.peakPowerW = this.state.livePowerW
@@ -380,6 +414,7 @@ export function buildDemoTelemetrySnapshot(): TelemetrySnapshot {
     disPowerW: null,
     bmsPowerW: 672,
     livePowerW: 672,
+    powerSource: 'bms',
     peakPowerW: 940,
     peakRegenW: -115,
     disSoc: 100,

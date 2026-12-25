@@ -1,5 +1,5 @@
 /**
- * 屏幕常亮 (Screen Wake Lock API) 封装
+ * 屏幕常亮 (Screen Wake Lock API + Bluefy 原生 setScreenDimEnabled 兜底) 封装
  * 骑行 HUD 或充电监测时保持屏幕常亮，切回前台时自动重新申请。
  */
 
@@ -15,30 +15,49 @@ interface NavigatorWithWakeLock {
   wakeLock?: {
     request(type: 'screen'): Promise<WakeLockSentinelLike>
   }
+  bluetooth?: {
+    setScreenDimEnabled?(enabled: boolean): Promise<void> | void
+  }
 }
 
 export function useWakeLock() {
   const nav = typeof navigator !== 'undefined' ? (navigator as unknown as NavigatorWithWakeLock) : null
-  const wakeSupported = !!nav?.wakeLock?.request
+  const hasBluefyDim = typeof nav?.bluetooth?.setScreenDimEnabled === 'function'
+  const wakeSupported = !!nav?.wakeLock?.request || hasBluefyDim
   const wakeActive = ref(false)
   const wakeWanted = ref(false)
 
   let sentinel: WakeLockSentinelLike | null = null
+  let usingBluefyDim = false
 
   async function acquire(): Promise<boolean> {
-    if (!wakeSupported || !nav?.wakeLock) return false
-    try {
-      if (sentinel && !sentinel.released) return true
-      sentinel = await nav.wakeLock.request('screen')
-      wakeActive.value = true
-      sentinel.addEventListener('release', () => {
-        wakeActive.value = false
-      })
-      return true
-    } catch {
-      wakeActive.value = false
-      return false
+    if (!wakeSupported || !nav) return false
+    if (nav.wakeLock?.request) {
+      try {
+        if (sentinel && !sentinel.released) return true
+        sentinel = await nav.wakeLock.request('screen')
+        wakeActive.value = true
+        usingBluefyDim = false
+        sentinel.addEventListener('release', () => {
+          if (!usingBluefyDim) wakeActive.value = false
+        })
+        return true
+      } catch {
+        /* fallback to Bluefy dim control if available */
+      }
     }
+    if (hasBluefyDim && nav.bluetooth?.setScreenDimEnabled) {
+      try {
+        await nav.bluetooth.setScreenDimEnabled(false)
+        usingBluefyDim = true
+        wakeActive.value = true
+        return true
+      } catch {
+        usingBluefyDim = false
+      }
+    }
+    wakeActive.value = false
+    return false
   }
 
   async function release(): Promise<void> {
@@ -51,6 +70,14 @@ export function useWakeLock() {
       }
     }
     sentinel = null
+    if (usingBluefyDim && nav?.bluetooth?.setScreenDimEnabled) {
+      try {
+        await nav.bluetooth.setScreenDimEnabled(true)
+      } catch {
+        /* ignore */
+      }
+    }
+    usingBluefyDim = false
     wakeActive.value = false
   }
 

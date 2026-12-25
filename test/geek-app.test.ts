@@ -198,6 +198,54 @@ describe('TelemetrySession', () => {
     expect(t2.snapshot.peakRegenW).toBe(-100)
     expect(maxInFlight).toBe(1) // strictly serialized
   })
+
+  it('ignores dummy-zero DIS 0x01:0xBD when BMS reports real current and auto-skips after 2 ticks', async () => {
+    let bdCalls = 0
+    const prober: RegisterProber = async (mod, idx) => {
+      if (mod === 0x07 && idx === 0x19) return { ok: true, data: u16LE(16250), elapsedMs: 2 }
+      if (mod === 0x07 && idx === 0x18) return { ok: true, data: u16LE(25000), elapsedMs: 2 }
+      if (mod === 0x01 && idx === 0x33) return { ok: true, data: u16LE(4810), elapsedMs: 2 } // 48.10V
+      if (mod === 0x01 && idx === 0xbd) {
+        bdCalls++
+        return { ok: true, data: i16LE(0), elapsedMs: 2 } // dummy 0 W
+      }
+      if (mod === 0x07 && idx === 0x33) return { ok: true, data: i16LE(-1810), elapsedMs: 2 } // -18.10A
+      return { ok: false, data: null, reason: 'timeout', elapsedMs: 2 }
+    }
+
+    const session = new TelemetrySession(0x07)
+    const t0 = await session.pollTick(prober)
+    expect(t0.snapshot.bmsPowerW).toBe(871)
+    expect(t0.snapshot.livePowerW).toBe(871)
+    expect(t0.snapshot.powerSource).toBe('bms')
+    expect(t0.snapshot.peakPowerW).toBe(871)
+    expect(bdCalls).toBe(1)
+
+    const t1 = await session.pollTick(prober)
+    expect(t1.snapshot.livePowerW).toBe(871)
+    expect(t1.snapshot.powerSource).toBe('bms')
+    expect(bdCalls).toBe(2)
+    expect(session.getSkippedRegisters()).toContain('0x01:0xBD(恒0)')
+
+    await session.pollTick(prober)
+    expect(bdCalls).toBe(2) // skipped on tick 2+
+  })
+
+  it('prefers real non-zero DIS 0x01:0xBD power when supported', async () => {
+    const prober: RegisterProber = async (mod, idx) => {
+      if (mod === 0x07 && idx === 0x19) return { ok: true, data: u16LE(16250), elapsedMs: 2 }
+      if (mod === 0x07 && idx === 0x18) return { ok: true, data: u16LE(25000), elapsedMs: 2 }
+      if (mod === 0x01 && idx === 0x33) return { ok: true, data: u16LE(5000), elapsedMs: 2 }
+      if (mod === 0x01 && idx === 0xbd) return { ok: true, data: i16LE(650), elapsedMs: 2 }
+      if (mod === 0x07 && idx === 0x33) return { ok: true, data: i16LE(-1300), elapsedMs: 2 }
+      return { ok: false, data: null, reason: 'timeout', elapsedMs: 2 }
+    }
+
+    const session = new TelemetrySession(0x07)
+    const t0 = await session.pollTick(prober)
+    expect(t0.snapshot.livePowerW).toBe(650)
+    expect(t0.snapshot.powerSource).toBe('dis')
+  })
 })
 
 describe('trip-tracker', () => {
