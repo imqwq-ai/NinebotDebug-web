@@ -187,7 +187,7 @@ describe('TelemetrySession', () => {
     expect(t1.snapshot.bmsPowerW).toBe(480)
     expect(t1.snapshot.livePowerW).toBe(480)
     expect(t1.snapshot.voltageSagV).toBe(-2)
-    expect(session.getSkippedRegisters()).toContain('0x01:0x26')
+    expect(session.getSkippedRegisters()).not.toContain('0x01:0x26') // 4-fail threshold
     expect(session.getSkippedRegisters()).toContain('0x01:0xBD')
 
     // Tick 2: charging +2.00A @ 50.00V => -100W
@@ -197,6 +197,76 @@ describe('TelemetrySession', () => {
     expect(t2.snapshot.bmsPowerW).toBe(-100)
     expect(t2.snapshot.peakRegenW).toBe(-100)
     expect(maxInFlight).toBe(1) // strictly serialized
+  })
+
+  it('backs off unconfirmed 0x01:0x26 after 4 timeouts and recovers automatically on tick 10', async () => {
+    let allow26 = false
+    const prober: RegisterProber = async (mod, idx) => {
+      if (mod === 0x07 && idx === 0x19) return { ok: true, data: u16LE(16250), elapsedMs: 2 }
+      if (mod === 0x07 && idx === 0x18) return { ok: true, data: u16LE(25000), elapsedMs: 2 }
+      if (mod === 0x01 && idx === 0x33) return { ok: true, data: u16LE(4950), elapsedMs: 2 }
+      if (mod === 0x01 && idx === 0x26) {
+        return allow26
+          ? { ok: true, data: u16LE(243), elapsedMs: 2 }
+          : { ok: false, data: null, reason: 'timeout', elapsedMs: 2 }
+      }
+      return { ok: false, data: null, reason: 'timeout', elapsedMs: 2 }
+    }
+
+    const session = new TelemetrySession(0x07)
+    // ticks 0..3 fail
+    for (let i = 0; i < 4; i++) {
+      await session.pollTick(prober)
+    }
+    expect(session.getSkippedRegisters()).toContain('0x01:0x26')
+
+    // ticks 4..9 skip re-probe, tick 10 re-probes and recovers
+    allow26 = true
+    for (let i = 4; i < 10; i++) {
+      await session.pollTick(prober)
+      expect(session.getSkippedRegisters()).toContain('0x01:0x26')
+    }
+    const t10 = await session.pollTick(prober)
+    expect(t10.snapshot.bleSpeedKmh).toBe(24.3)
+    expect(session.getSkippedRegisters()).not.toContain('0x01:0x26')
+  })
+
+  it('never marks confirmed 0x01:0x26 as unsupported after transient timeouts and resumes immediately', async () => {
+    let spdResp: number | null = 215 // 21.5 km/h
+    const prober: RegisterProber = async (mod, idx) => {
+      if (mod === 0x07 && idx === 0x19) return { ok: true, data: u16LE(16250), elapsedMs: 2 }
+      if (mod === 0x07 && idx === 0x18) return { ok: true, data: u16LE(25000), elapsedMs: 2 }
+      if (mod === 0x01 && idx === 0x33) return { ok: true, data: u16LE(4950), elapsedMs: 2 }
+      if (mod === 0x01 && idx === 0x26) {
+        return spdResp !== null
+          ? { ok: true, data: u16LE(spdResp), elapsedMs: 2 }
+          : { ok: false, data: null, reason: 'timeout', elapsedMs: 2 }
+      }
+      return { ok: false, data: null, reason: 'timeout', elapsedMs: 2 }
+    }
+
+    const session = new TelemetrySession(0x07)
+    const t0 = await session.pollTick(prober)
+    expect(t0.snapshot.bleSpeedKmh).toBe(21.5)
+
+    // 3 transient timeouts: still NOT skipped
+    spdResp = null
+    for (let i = 0; i < 3; i++) {
+      const snap = await session.pollTick(prober)
+      expect(snap.snapshot.bleSpeedKmh).toBe(21.5)
+      expect(session.getSkippedRegisters()).not.toContain('0x01:0x26')
+    }
+
+    // 4th timeout clears stale value but still keeps polling next tick
+    const t4 = await session.pollTick(prober)
+    expect(t4.snapshot.bleSpeedKmh).toBeNull()
+    expect(session.getSkippedRegisters()).not.toContain('0x01:0x26')
+
+    // Next valid reply immediately restores wheel speed
+    spdResp = 268
+    const t5 = await session.pollTick(prober)
+    expect(t5.snapshot.bleSpeedKmh).toBe(26.8)
+    expect(session.getSkippedRegisters()).not.toContain('0x01:0x26')
   })
 
   it('ignores dummy-zero DIS 0x01:0xBD when BMS reports real current and auto-skips after 2 ticks', async () => {

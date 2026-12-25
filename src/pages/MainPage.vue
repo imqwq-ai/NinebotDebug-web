@@ -100,7 +100,7 @@ import RiskDialog from '../components/RiskDialog.vue'
 import CellChart from '../components/CellChart.vue'
 import ChargeCurve from '../components/ChargeCurve.vue'
 
-const VERSION = '1.0.1'
+const VERSION = '1.0.2'
 const RISK_PHRASE = '我已阅读以上内容并同意解锁工程写入区'
 
 type AppTab = 'cockpit' | 'trips' | 'battery' | 'explore'
@@ -463,6 +463,8 @@ async function doPair(): Promise<void> {
 
 function doDisconnect(): void {
   stopTelemetryLoop()
+  telemetrySession = null
+  telemetrySkipped.value = []
   stopChargeMonitor()
   stopBmsHiddenScan()
   disconnect()
@@ -738,8 +740,9 @@ function startTelemetry(): void {
   }
   telemetryWanted = true
   telemetryActive.value = true
-  if (!telemetrySession) {
+  if (!telemetrySession || telemetrySkipped.value.includes('0x01:0x26')) {
     telemetrySession = createTelemetrySession(diagSummary.value?.bmsModule ?? 0x07)
+    telemetrySkipped.value = []
   }
   pushLog('[hud] 已开启只读实时遥测', 'info')
   void pollTelemetryOnce()
@@ -1315,6 +1318,8 @@ watch(
   (ok) => {
     if (!ok) {
       stopTelemetryLoop()
+      telemetrySession = null
+      telemetrySkipped.value = []
       stopChargeMonitor()
       stopBmsHiddenScan()
     }

@@ -66,6 +66,8 @@ const round2 = (v: number): number | null => (Number.isFinite(v) ? Math.round(v 
 const round3 = (v: number): number => Math.round(v * 1000) / 1000
 
 const MAX_OPTIONAL_TIMEOUTS = 2
+const MAX_SPEED_INIT_TIMEOUTS = 4
+const SPEED_REPROBE_INTERVAL = 10
 const MAX_SPARK_POINTS = 48
 
 export class TelemetrySession {
@@ -74,6 +76,7 @@ export class TelemetrySession {
   private fullRaw: number | null = null
   private designRaw: number | null = null
   private failCount26 = 0
+  private seen26 = false
   private failCountBD = 0
   private failCount74 = 0
   private disPowerZeroContradictions = 0
@@ -131,7 +134,7 @@ export class TelemetrySession {
 
   public getSkippedRegisters(): string[] {
     const list: string[] = []
-    if (this.failCount26 >= MAX_OPTIONAL_TIMEOUTS) list.push('0x01:0x26')
+    if (!this.seen26 && this.failCount26 >= MAX_SPEED_INIT_TIMEOUTS) list.push('0x01:0x26')
     if (this.disPowerZeroContradictions >= MAX_OPTIONAL_TIMEOUTS) {
       list.push('0x01:0xBD(恒0)')
     } else if (this.failCountBD >= MAX_OPTIONAL_TIMEOUTS) {
@@ -179,10 +182,15 @@ export class TelemetrySession {
     }
 
     // Fast group (every tick)
-    if (this.failCount26 < MAX_OPTIONAL_TIMEOUTS) {
-      const rSpd = await readOne(0x01, 0x26, 2, 420)
+    const shouldPoll26 =
+      this.seen26 ||
+      this.failCount26 < MAX_SPEED_INIT_TIMEOUTS ||
+      tick % SPEED_REPROBE_INTERVAL === 0
+    if (shouldPoll26) {
+      const rSpd = await readOne(0x01, 0x26, 2, 750)
       if (rSpd.disconnected) return { snapshot: this.getSnapshot(), disconnected: true }
       if (rSpd.ok) {
+        this.seen26 = true
         this.failCount26 = 0
         const u = readUintLE(rSpd.data)
         if (u !== null && u <= 1500) {
@@ -192,11 +200,15 @@ export class TelemetrySession {
         }
       } else {
         this.failCount26++
-        if (this.failCount26 >= MAX_OPTIONAL_TIMEOUTS) this.state.bleSpeedKmh = null
+        if (!this.seen26 && this.failCount26 >= MAX_SPEED_INIT_TIMEOUTS) {
+          this.state.bleSpeedKmh = null
+        } else if (this.seen26 && this.failCount26 >= 4) {
+          this.state.bleSpeedKmh = null
+        }
       }
     }
 
-    const rV33 = await readOne(0x01, 0x33, 2, 420)
+    const rV33 = await readOne(0x01, 0x33, 2, 600)
     if (rV33.disconnected) return { snapshot: this.getSnapshot(), disconnected: true }
     if (rV33.ok) {
       const u = readUintLE(rV33.data)

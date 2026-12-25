@@ -2,7 +2,7 @@
  * 策略：导航请求走网络优先（离线回落缓存），静态资源走缓存优先。
  * 基于 self.registration.scope 计算路径，同时兼容根路径与子路径部署（如 GitHub Pages）。
  */
-const CACHE = 'nb-toolbox-v5'
+const CACHE = 'nb-toolbox-v6'
 const SCOPE_URL = self.registration.scope
 const toScopedUrl = (path) => new URL(path, SCOPE_URL).href
 const PRECACHE = ['./', './index.html', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png'].map(
